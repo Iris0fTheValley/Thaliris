@@ -90,6 +90,35 @@ def _file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+_SURFACE_READ_CHUNK_BYTES = 1024 * 1024
+
+
+class _SurfaceFileTooLarge(Exception):
+    """A surface file exceeded the bytes left in the snapshot budget."""
+
+
+def _surface_file_digest(path: Path, max_bytes: int) -> tuple[str, int]:
+    """Hash a surface file while reading no more than ``max_bytes + 1`` bytes."""
+    if max_bytes < 0:
+        raise _SurfaceFileTooLarge
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        while True:
+            request_size = min(_SURFACE_READ_CHUNK_BYTES, max_bytes - total + 1)
+            chunk = stream.read(request_size)
+            if not isinstance(chunk, bytes):
+                raise OSError("surface file read did not return bytes")
+            if not chunk:
+                break
+            next_total = total + len(chunk)
+            if next_total > max_bytes:
+                raise _SurfaceFileTooLarge
+            total = next_total
+            digest.update(chunk)
+    return digest.hexdigest(), total
+
+
 def _git_root(root: Path) -> Path | None:
     """Return an established Git root, None for a proven non-Git directory.
 
@@ -496,8 +525,10 @@ DURABLE_INDEX_RECOMMENDED_BYTES = 3 * 1024
 DURABLE_INDEX_HARD_MAX_BYTES = 16 * 1024
 SURFACE_MAX_ENTRIES = 512
 SURFACE_MAX_BYTES = 128 * 1024
-SURFACE_MAX_FILE_BYTES = 4 * 1024 * 1024
 SURFACE_MAX_TOTAL_FILE_BYTES = 16 * 1024 * 1024
+# Kept as the single-file limit for existing callers/tests; the cumulative
+# budget is authoritative, so a lone file may use all of it.
+SURFACE_MAX_FILE_BYTES = SURFACE_MAX_TOTAL_FILE_BYTES
 _STATE_FIELDS = {
     "schema_version", "revision", "task_id", "status", "goal", "current_milestone",
     "records", "active_work", "pending_results", "artifact_refs", "evidence_refs",
@@ -788,6 +819,32 @@ def _surface_identity(root: Path, path: str, status: str) -> dict[str, object]:
     return {"path": path, "state": "FILE", "identity": _file_digest(raw), "mode": raw.stat().st_mode & 0o7777, "git_status": status}
 
 
+def _surface_snapshot_identity(
+    root: Path,
+    path: str,
+    status: str,
+    max_file_bytes: int,
+) -> tuple[dict[str, object], int]:
+    """Build one snapshot entry and count the regular-file bytes actually read."""
+    raw = root.joinpath(*path.split("/"))
+    try:
+        info = raw.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return {"path": path, "state": "MISSING", "identity": None, "mode": None, "git_status": status}, 0
+    if stat.S_ISLNK(info.st_mode):
+        link = os.readlink(raw)
+        return {"path": path, "state": "SYMLINK", "identity": _digest(link.encode("utf-8")),
+                "mode": info.st_mode & 0o7777, "git_status": status}, 0
+    if not stat.S_ISREG(info.st_mode):
+        return {"path": path, "state": "SPECIAL", "identity": None,
+                "mode": info.st_mode & 0o7777, "git_status": status}, 0
+    if info.st_size > min(SURFACE_MAX_FILE_BYTES, max_file_bytes):
+        raise _SurfaceFileTooLarge
+    identity, observed_bytes = _surface_file_digest(raw, max_file_bytes)
+    return {"path": path, "state": "FILE", "identity": identity,
+            "mode": info.st_mode & 0o7777, "git_status": status}, observed_bytes
+
+
 def _surface_snapshot(root: Path) -> list[dict[str, object]] | str:
     try:
         proc = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=root, capture_output=True, check=False,
@@ -806,6 +863,11 @@ def _surface_snapshot(root: Path) -> list[dict[str, object]] | str:
         if not item:
             continue
         status, path = item[:2], item[3:].replace("\\", "/")
+        # Git's porcelain output marks an untracked directory (including an
+        # embedded repository) with one trailing slash. Normalize that Git
+        # boundary form before applying the stricter repo-relative validator.
+        if status == "??" and path.endswith("/"):
+            path = path[:-1]
         if status[:1] in {"R", "C"} and index < len(fields):
             # Porcelain -z reports the current/destination path in this item
             # and the source/old path in the following field.
@@ -813,13 +875,13 @@ def _surface_snapshot(root: Path) -> list[dict[str, object]] | str:
         if len(result) >= SURFACE_MAX_ENTRIES:
             return "UNAVAILABLE"
         _valid_relative(root, path)
-        raw = root.joinpath(*path.split("/"))
-        if not raw.is_symlink() and raw.is_file():
-            size = os.stat(raw).st_size
-            total_file_bytes += size
-            if size > SURFACE_MAX_FILE_BYTES or total_file_bytes > SURFACE_MAX_TOTAL_FILE_BYTES:
-                return "UNAVAILABLE"
-        result.append(_surface_identity(root, path, status))
+        try:
+            remaining = SURFACE_MAX_TOTAL_FILE_BYTES - total_file_bytes
+            item_identity, observed_bytes = _surface_snapshot_identity(root, path, status, remaining)
+        except (OSError, _SurfaceFileTooLarge):
+            return "UNAVAILABLE"
+        total_file_bytes += observed_bytes
+        result.append(item_identity)
     return sorted(result, key=lambda item: str(item["path"]))
 
 
@@ -1147,8 +1209,8 @@ def _state_capacity_error(size: int, state: dict[str, object] | None = None, *, 
     error = _capacity_error(
         "state_file", STATE_MAX_BYTES, size, unit="bytes", message="task state exceeds 512 KiB",
         recovery=("the task state is unchanged; " + reason + "judge the open observations or resolve the unresolved "
-                  "judgments so they can be evicted, shorten current records, or close this task (task-close still "
-                  "works) and start a new one that cites this Task ID"))
+                  "judgments when their evidence warrants it, shorten current records, or start a capacity continuation "
+                  "with the exact predecessor task_id, revision and state_sha256. Existing authority and close gates apply."))
     if error.details is not None:
         error.details.update(details_extra)
     return error
@@ -3018,7 +3080,7 @@ def task_start(root: Path, goal: str, milestone: str | None, input_file: str | N
     if not isinstance(goal, str) or not goal.strip() or len(goal) > 16_384:
         raise ValueError("goal must not be empty")
     partial = _read_input(input_file)
-    allowed = {"records", "active_work", "pending_results", "evidence_refs"}
+    allowed = {"records", "active_work", "pending_results", "evidence_refs", "capacity_continuation"}
     if set(partial) - allowed:
         raise ValueError("task-start accepts only mechanical ledger fields")
     with _lock(root):
@@ -3027,6 +3089,14 @@ def task_start(root: Path, goal: str, milestone: str | None, input_file: str | N
         state["active_work"] = partial.get("active_work", [])
         state["pending_results"] = partial.get("pending_results", [])
         state["evidence_refs"] = partial.get("evidence_refs", [])
+        continuation = None
+        if "capacity_continuation" in partial:
+            from . import recovery
+            continuation = recovery.continuation_create(root, partial["capacity_continuation"], state["task_id"])
+            state["evidence_refs"] = [*state["evidence_refs"], {
+                "id": "capacity-continuation", "kind": "capacity-continuation", "locator": continuation["locator"],
+                "summary": "Exact predecessor task, revision, state digest and unresolved evidence links",
+            }]
         source_ids = {str(item.get("id")) for item in state["evidence_refs"] if isinstance(item, dict)}
         known: set[str] = set()
         for item in partial.get("records", []):
@@ -3040,7 +3110,10 @@ def task_start(root: Path, goal: str, milestone: str | None, input_file: str | N
         target = _safe_without_final_symlink(root, f".context/tasks/{state['task_id']}/state.json")
         _atomic_write(target, _state_payload(root, state))
         select_task(root, str(state["task_id"]))
-    return _task_ack(state, ["task"])
+    result = _task_ack(state, ["task"])
+    if continuation is not None:
+        result["capacity_continuation"] = continuation
+    return result
 
 
 def task_update(root: Path, actor: str, base_revision: int, input_file: str | None) -> dict[str, object]:
@@ -3438,8 +3511,16 @@ def _continuity_open(state: dict[str, object], *, latest: bool = True) -> tuple[
     pending = [{"requirement_ref": ref, "observation_id": observation["id"], "candidate": observation["candidate"], "handoff_id": observation["handoff_id"]}
                for observation in data.get("observations", []) for ref in observation["requirement_refs"] if (ref, observation["id"]) not in incorporated]
     cited = {ref for j in judgments for ref in j["observation_refs"]}
-    pending.extend({"requirement_ref": None, "observation_id": o["id"], "candidate": o["candidate"], "handoff_id": o["handoff_id"]}
-                   for o in data.get("observations", []) if not o["requirement_refs"] and o["id"] not in cited)
+    for observation in data.get("observations", []):
+        if observation["requirement_refs"] or observation["id"] in cited:
+            continue
+        item = {"requirement_ref": None, "observation_id": observation["id"], "candidate": observation["candidate"],
+                "handoff_id": observation["handoff_id"]}
+        submitted = observation.get("claim", {}).get("requirement")
+        if submitted == observation["candidate"]:
+            item.update(classification="unclassified", classification_reason="candidate_used_as_requirement",
+                        submitted_requirement=submitted)
+        pending.append(item)
     # Explicit model-authored continuity edges address a prior decision basis.
     # Legacy exact recitation of its complete observation basis also suffices.
     addressed = {ref for j in judgments for ref in j.get("judgment_refs", [])}
@@ -3492,8 +3573,7 @@ def evidence_summary(state: dict[str, object], offset: int = 0, *, max_bytes: in
     if type(max_bytes) is not int or max_bytes < 256:
         raise ValueError("invalid evidence summary budget")
     pending, unresolved, latest = _continuity_open(state)
-    entries = [("unincorporated", {"observation_id": item["observation_id"], "requirement_ref": item["requirement_ref"],
-                                   "handoff_id": item["handoff_id"], "candidate": item["candidate"]}) for item in pending]
+    entries = [("unincorporated", item) for item in pending]
     entries += [("unresolved_judgments", item) for item in unresolved]
     response: dict[str, object] = {
         "unincorporated_total": len(pending),
@@ -3612,6 +3692,13 @@ def _append_continuity(
         payload = dict(parsed_payload)
     else:
         payload = _read_input(input_file)
+    if kind == "observations":
+        from . import recovery
+        if set(payload) == {"observations"} and isinstance(payload["observations"], list):
+            payload["observations"] = [recovery.normalize_observation(root, entry) if isinstance(entry, dict) else entry
+                                       for entry in payload["observations"]]
+        else:
+            payload = recovery.normalize_observation(root, payload)
     if override_reason is not None:
         payload = _with_override_reason(payload, kind, override_reason)
     with _lock(root):

@@ -522,6 +522,59 @@ def test_git_rename_uses_destination_as_current_surface_path(tmp_path: Path) -> 
     assert [item["path"] for item in surface] == ["new.py"]
 
 
+def test_untracked_nested_repository_directory_is_recorded_in_task_surface(tmp_path: Path) -> None:
+    root = repo(tmp_path)
+    nested = root / "Borderless-Gaming"
+    nested.mkdir()
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    subprocess.run(["git", "-C", str(nested), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(nested), "config", "user.email", "test@example.invalid"], check=True)
+    (nested / "inside.txt").write_text("nested repository\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(nested), "add", "inside.txt"], check=True)
+    subprocess.run(["git", "-C", str(nested), "commit", "-qm", "nested"], check=True)
+
+    porcelain = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=root,
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert b"?? Borderless-Gaming/\0" in porcelain
+
+    surface = core._surface_snapshot(root)
+    assert isinstance(surface, list)
+    nested_entry = next(item for item in surface if item["path"] == "Borderless-Gaming")
+    assert nested_entry["state"] == "SPECIAL"
+    assert nested_entry["git_status"] == "??"
+    with pytest.raises(ValueError, match="path must be normalized POSIX repo-relative"):
+        core._valid_relative(root, "Borderless-Gaming/")
+
+    started = core.task_start(root, "record nested repository surface", None, None)
+    assert started["status"] == "ACTIVE"
+    shown = core.task_show(root)
+    assert any(item["path"] == "Borderless-Gaming" for item in shown["state"]["task_surface_baseline"])
+    assert shown["task_surface_delta"]["status"] == "AVAILABLE"
+    assert shown["task_surface_delta"]["paths"] == []
+
+
+@pytest.mark.parametrize("git_path", ["/absolute/", "../escape/", "inner//file/", "inner//"])
+def test_surface_snapshot_keeps_rejecting_invalid_paths_with_git_directory_suffix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_path: str,
+) -> None:
+    root = repo(tmp_path)
+    monkeypatch.setattr(
+        core.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0] if args else [], 0, f"?? {git_path}\0".encode("utf-8"), b""
+        ),
+    )
+    with pytest.raises(ValueError, match="path must be normalized POSIX repo-relative"):
+        core._surface_snapshot(root)
+
+
 def test_task_get_and_artifact_get_return_only_the_selected_object(tmp_path: Path) -> None:
     root = repo(tmp_path)
     started = core.task_start(root, "bounded retrieval", None, write_json(tmp_path / "objects.json", {
@@ -778,22 +831,102 @@ def test_small_dirty_surface_remains_recorded(tmp_path: Path) -> None:
     assert item["identity"] == hashlib.sha256(b"small").hexdigest()
 
 
-def test_large_surface_file_stat_degrades_whole_snapshot_without_hash(tmp_path: Path, monkeypatch) -> None:
+def test_surface_snapshots_hash_large_files_and_detect_tail_changes(tmp_path: Path) -> None:
     root = repo(tmp_path)
-    path = root / "large.txt"
-    path.write_text("small placeholder", encoding="utf-8")
-    original_stat = core.os.stat
+    path = root / "large.bin"
+    size = 5_507_278
+    path.write_bytes(bytes(size))
 
-    def large_stat(candidate: object, *args: object, **kwargs: object):
-        result = original_stat(candidate, *args, **kwargs)
-        if "large" in str(candidate):
-            return type("Stat", (), {"st_size": core.SURFACE_MAX_FILE_BYTES + 1, "st_mode": result.st_mode})()
-        return result
+    baseline = core._surface_snapshot(root)
+    assert isinstance(baseline, list)
+    item = next(item for item in baseline if item["path"] == "large.bin")
+    assert item["state"] == "FILE"
+    assert item["identity"] == hashlib.sha256(bytes(size)).hexdigest()
+    assert item["mode"] == path.stat().st_mode & 0o7777
+    assert item["git_status"] == "??"
+    assert core._surface_delta(root, baseline)["paths"] == []
 
-    monkeypatch.setattr(core.os, "stat", large_stat)
-    monkeypatch.setattr(core, "_file_digest", lambda _path: (_ for _ in ()).throw(AssertionError("large file hashed")))
+    with path.open("r+b") as stream:
+        stream.seek(5_000_000)
+        stream.write(b"x")
+    changed = core._surface_delta(root, baseline)
+    assert changed["status"] == "AVAILABLE"
+    assert changed["paths"] == ["large.bin"]
+    assert changed["before"][0]["identity"] != changed["after"][0]["identity"]
+
+
+def _sparse_file(path: Path, size: int) -> None:
+    with path.open("wb") as stream:
+        stream.truncate(size)
+
+
+def test_surface_rejects_single_file_and_cumulative_budget_overflow(tmp_path: Path) -> None:
+    single_root = repo(tmp_path / "single")
+    _sparse_file(single_root / "single.bin", core.SURFACE_MAX_FILE_BYTES + 1)
+    assert core._surface_snapshot(single_root) == "UNAVAILABLE"
+
+    total_root = repo(tmp_path / "total")
+    _sparse_file(total_root / "a.bin", 8 * 1024 * 1024 + 1)
+    _sparse_file(total_root / "b.bin", 8 * 1024 * 1024)
+    assert core._surface_snapshot(total_root) == "UNAVAILABLE"
+
+
+def test_surface_read_budget_holds_when_file_grows_after_stat(tmp_path: Path, monkeypatch) -> None:
+    root = repo(tmp_path)
+    path = root / "growing.bin"
+    path.write_bytes(b"small before stat")
+    original_open = Path.open
+    grew = False
+    requests: list[int] = []
+    observed: list[int] = []
+
+    class TrackingReader:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def __enter__(self):
+            self.wrapped.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.wrapped.__exit__(*args)
+
+        def read(self, size: int = -1) -> bytes:
+            requests.append(size)
+            chunk = self.wrapped.read(size)
+            observed.append(len(chunk))
+            return chunk
+
+    def grow_then_open(candidate: Path, mode: str = "r", *args, **kwargs):
+        nonlocal grew
+        if candidate == path and mode == "rb" and not grew:
+            grew = True
+            with original_open(candidate, "wb") as writer:
+                writer.truncate(core.SURFACE_MAX_TOTAL_FILE_BYTES * 2)
+            return TrackingReader(original_open(candidate, mode, *args, **kwargs))
+        return original_open(candidate, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", grow_then_open)
     assert core._surface_snapshot(root) == "UNAVAILABLE"
-    assert core.task_start(root, "large file surface", None, None)["status"] == "ACTIVE"
+    assert grew
+    assert max(requests) <= 1024 * 1024
+    assert core.SURFACE_MAX_TOTAL_FILE_BYTES - 1024 * 1024 < sum(observed) <= core.SURFACE_MAX_TOTAL_FILE_BYTES + 1
+
+
+def test_surface_file_read_error_makes_whole_snapshot_unavailable(tmp_path: Path, monkeypatch) -> None:
+    root = repo(tmp_path)
+    path = root / "unreadable.bin"
+    path.write_bytes(b"content")
+    original_open = Path.open
+
+    def fail_surface_read(candidate: Path, mode: str = "r", *args, **kwargs):
+        if candidate == path and mode == "rb":
+            raise PermissionError("simulated read failure")
+        return original_open(candidate, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_surface_read)
+    assert core._surface_snapshot(root) == "UNAVAILABLE"
+    assert core._surface_delta(root, [])["status"] == "UNAVAILABLE"
 
 
 def test_surface_identity_hashes_regular_files_streaming(tmp_path: Path, monkeypatch) -> None:

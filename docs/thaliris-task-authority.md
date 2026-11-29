@@ -294,6 +294,10 @@ bounded by a 60 second timeout (`GIT_TIMEOUT_SECONDS`): a timeout leaves the sur
 baseline `UNAVAILABLE` or the base head unknown, and a timed-out root discovery or
 ignore check is refused as UNKNOWN rather than treated as an answer.
 
+Surface snapshots also cap Git porcelain output at 128 KiB, entries at 512, and
+streamed regular-file contents at 16 MiB total. If a file exceeds the remaining
+budget or cannot be read completely, the whole surface is `UNAVAILABLE`.
+
 Controller-local observations are written under the adapter's ordinary revision CAS
 and authority checkpoint. Core reads every supported schema without writing on read;
 schema 8 permits `provenance:controller-local`, a Controller producer, null handoff,

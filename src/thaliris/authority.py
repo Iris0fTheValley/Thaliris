@@ -7,6 +7,7 @@ The external store is a shared-OS governance boundary, not authentication.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -260,10 +261,18 @@ def _validate_parallel_dispatch(value: object) -> None:
             write_scopes.add(item)
 
 
-def digest(target: Path) -> str:
-    if target.is_symlink() or target.exists() and not target.is_file():
+def _file_stamp(target: Path) -> tuple[int, ...] | None:
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
         raise ValueError("TASK_AUTHORITY_UNSAFE_PATH")
-    return hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else "ABSENT"
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def digest(target: Path) -> str:
+    return hashlib.sha256(target.read_bytes()).hexdigest() if _file_stamp(target) is not None else "ABSENT"
 
 
 def _is_link(path: Path) -> bool:
@@ -398,7 +407,7 @@ class AuthorityStore:
 
     def read(self) -> dict | None:
         target = self.path()
-        if digest(target) == "ABSENT":
+        if _file_stamp(target) is None:
             return None
         try:
             record = json.loads(target.read_text(encoding="utf-8"))
@@ -488,24 +497,60 @@ class AuthorityStore:
         return record
 
     def check(self, *, evidence: Mapping[str, tuple[Path, str]] | None = None) -> dict | None:
+        return self._check(evidence, None)
+
+    def check_with_evidence(self, callback: Callable[[dict], Mapping[str, tuple[Path, str]] | None]) -> dict | None:
+        """Resolve adapter evidence once from a copy of the checked ACTIVE anchor.
+
+        The caller holds the task transaction. The resolver may inspect adapter
+        facts but must not write files or change the selected task.
+        """
+        if not callable(callback):
+            raise TypeError("an evidence resolver is required")
+        return self._check(None, callback)
+
+    def _check(self, evidence: Mapping[str, tuple[Path, str]] | None,
+               callback: Callable[[dict], Mapping[str, tuple[Path, str]] | None] | None) -> dict | None:
+        # Reject observable replacements during adapter work. Stamps never
+        # replace the exact digest checks or authorize a later operation.
+        watched = []
+        if callback is not None:
+            anchor = self.path()
+            watched.append((anchor, _file_stamp(anchor), "TASK_AUTHORITY_CHANGED"))
         record = self.read()
         if record is None:
             return None
+        path = core._state_path(self.root, self.task_id)
         if record["status"] != "ACTIVE":
-            if digest(core._state_path(self.root, self.task_id)) != record["state_sha256"]:
+            if digest(path) != record["state_sha256"]:
                 raise ValueError("TASK_AUTHORITY_RETIRED_STATE_CHANGED")
             return None
-        if digest(core._state_path(self.root, self.task_id)) != record["state_sha256"]:
+        state_stamp = _file_stamp(path)
+        if state_stamp is None:
             raise ValueError("TASK_AUTHORITY_STATE_CHANGED")
-        if any(digest(self.root / name) != expected for name, expected in record["security"].items()):
-            raise ValueError("TASK_AUTHORITY_SECURITY_CHANGED")
-        state = json.loads(core._state_path(self.root, self.task_id).read_text(encoding="utf-8"))
-        if state.get("task_id") != record["task_id"] or state.get("goal") != record["goal"] or state.get("status") != "ACTIVE":
+        watched.append((path, state_stamp, "TASK_AUTHORITY_STATE_CHANGED"))
+        raw = core.read_state_bytes(path)
+        if hashlib.sha256(raw).hexdigest() != record["state_sha256"]:
+            raise ValueError("TASK_AUTHORITY_STATE_CHANGED")
+        for name, expected in record["security"].items():
+            target = self.root / name
+            if callback is not None:
+                watched.append((target, _file_stamp(target), "TASK_AUTHORITY_SECURITY_CHANGED"))
+            if digest(target) != expected:
+                raise ValueError("TASK_AUTHORITY_SECURITY_CHANGED")
+        state = json.loads(raw.decode("utf-8"))
+        if (not isinstance(state, dict) or state.get("task_id") != record["task_id"]
+                or state.get("goal") != record["goal"] or state.get("status") != "ACTIVE"):
             raise ValueError("TASK_AUTHORITY_IDENTITY_CHANGED")
+        if callback is not None:
+            evidence = callback(copy.deepcopy(record))
         for field, (target, error) in (evidence or {}).items():
             # An adapter evidence digest that an older adapter or Core never recorded has nothing
             # to compare against; every digest the anchor does hold is compared exactly.
             if field in record and digest(target) != record[field]:
+                raise ValueError(error)
+        for target, stamp, error in watched:
+            if _file_stamp(target) != stamp:
                 raise ValueError(error)
         return record
 

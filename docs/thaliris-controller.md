@@ -174,15 +174,15 @@ to Controller; diagnose the management failure and keep assurance UNKNOWN.
 
 Choose the minimum necessary fresh role for the Workstream's work shape:
 
-| Role | Responsibility | Default native binding |
+| Role | Responsibility | Default native model/effort |
 | --- | --- | --- |
-| Investigator | Investigator | gpt-6-luna/xhigh |
-| Curator | Curator | gpt-6-luna/xhigh |
-| Reasoning Specialist | Reasoning specialist | gpt-6.1-sol/high |
-| Implementer | Implementer | gpt-6-luna/xhigh |
-| Focused Implementer | Focused implementer | gpt-6.1-sol/high |
-| Verifier | Verifier | gpt-6-luna/xhigh |
-| Reviewer | Reviewer | gpt-6.1-sol/high |
+| Investigator | Selected factual discovery, including nested Scanner work | gpt-6-luna/max |
+| Curator | Selected durable knowledge and INDEX reconciliation | gpt-6-luna/max |
+| Reasoning Specialist | Independent challenge to the decision basis | gpt-6.3-astra/high |
+| Implementer | Stable direction and deterministic convergence | gpt-6-luna/max |
+| Focused Implementer | Coupled invariants and sustained reasoning/implementation | gpt-6.3-astra/high |
+| Verifier | Optional read-only compatibility and readiness checks | gpt-6-luna/max |
+| Reviewer | Optional independent read-only candidate challenge | gpt-6.3-astra/high |
 
 Controller has no fixed model, effort or native profile; Host/user selection applies.
 Investigator gathers broad facts, not architecture decisions. Reasoning Specialist
@@ -192,11 +192,18 @@ covering Implementer and Focused Implementer; profiles select execution facts fo
 those same semantic roles. Stable direction and deterministic convergence use
 ordinary Implementer; coupled invariants requiring sustained reasoning use Focused
 Implementer. Choose one profile per Workstream, not a ladder or size threshold.
-Automatic routing stops at Sol; static Astra medium/xhigh profiles require current-task
-user authorization before spawn. Per-spawn model/effort overrides are denied.
+Any Astra selection requires current-task user authorization before spawn, including
+when the Hook would supply Astra for an omitted model. Without authorization,
+explicitly select a permitted model that meets the task minimum or report the conflict. Static
+Astra medium/xhigh compatibility profiles retain their fixed bindings (`gpt-6.3-astra`);
+do not use them to bypass that authorization. Ordinary profiles allow native model/effort
+selection within the selected task constraints. Known children cannot choose any
+Astra-family model (`gpt-6-astra`, `gpt-6.2-astra` or a later release)
+for their own delegation. This restriction does not mechanically prove current-task
+human opt-in; preserve that decision in the selected handoff.
 The dedicated luna-only installation requires `execution_constraint: luna-only`
 in the authority contract; it retains semantic roles, restricts ordinary profiles
-to Luna/xhigh, and forbids Astra. Children cannot alter the frozen constraint.
+to the Luna family, and forbids Astra. Children cannot alter the frozen constraint.
 
 ## Handoff and operational acceptance
 

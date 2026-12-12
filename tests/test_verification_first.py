@@ -1099,4 +1099,4 @@ def test_cli_new_writes_require_an_explicit_task_id(tmp_path, capsys):
 
 def test_version_is_0_6_2():
     from thaliris import __version__
-    assert __version__ == "0.6.3"
+    assert __version__ == "0.6.4"

@@ -259,7 +259,8 @@ def test_routing_byte_limit_is_named_and_keeps_its_message(tmp_path):
     core.task_start(root, "capacity", None, None)
     before = core._state_path(root).read_bytes()
     with pytest.raises(core.ThalirisError, match="Active Work \\+ Pending Results exceed 8192 UTF-8 bytes") as caught:
-        core.task_update(root, "controller", 1, payload(root, "big", {"active_work": ["a" * 3000] * 3}))
+        reservation = json.dumps({"reservation": "a" * 3000})
+        core.task_update(root, "controller", 1, payload(root, "big", {"active_work": [reservation] * 3}))
     assert_capacity(caught.value, "active_work+pending_results", 8192)
     assert caught.value.details["unit"] == "UTF-8 bytes" and caught.value.details["count"] > 8192
     assert core._state_path(root).read_bytes() == before

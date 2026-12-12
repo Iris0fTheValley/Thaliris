@@ -18,7 +18,7 @@ Thaliris builds on the native Agent capabilities of Hosts such as Codex, DeepSee
 
 > **Status: Beta.** Real refactoring work has shown an implementer dispatching an investigation, a Controller starting an independent review, and counterevidence driving repairs. The sample is too small to establish a general quality or cost advantage. See [empirical observations](#empirical-observations).
 >
-> **Versions:** this document describes the source versions on each repository's `main` branch: Core 0.6.3, Codex adapter 0.5.7, Claude Code plugin 0.4.2 and DSH plugin 0.3.2. Version numbers describe source, not an installation on a given machine; updated files in a repository or on disk do not prove that a running Host has loaded the new version.
+> **Source version** is [Core 0.6.4](pyproject.toml). Each adapter declares its current version on its own `main` branch. See [Codex](https://github.com/Iris0fTheValley/Thaliris-codex/blob/main/pyproject.toml), [Claude Code](https://github.com/Iris0fTheValley/Thaliris-claude/blob/main/.claude-plugin/plugin.json) and [DSH](https://github.com/Iris0fTheValley/Thaliris-dsh/blob/main/package.json). Verify the locally installed version and the version loaded by the running Host separately.
 > [Core 0.6.2 release notes](docs/releases/0.6.2.md)
 
 ## Why more than context management
@@ -113,14 +113,16 @@ The Controller needs all of these capabilities; each one matters:
 
 Capabilities each role needs, and recommended models:
 
+Astra requires explicit user authorization for the current task, including when routing fills an omitted model. The Host or user selects the Controller model.
+
 | Role | Capabilities needed | GPT (Codex) | Claude (Claude Code) |
 | --- | --- | --- | --- |
-| Controller | All six above; integrates the original objective, acceptance criteria and evidence to decide product acceptance | gpt-6.1-sol (high or above); gpt-6-astra when the user explicitly selects it | Opus |
+| Controller | All six above; integrates the original objective, acceptance criteria and evidence to decide product acceptance | gpt-6.3-astra (high or above) | Opus |
 | Investigator | Gathers facts and sources broadly and accurately within the selected scope, stating covered and uncovered scope | gpt-6-luna (max) | Sonnet |
 | Implementer | Implements, verifies and repairs ordinary defects within an accepted direction until deterministic convergence | gpt-6-luna (max) | Sonnet |
-| Focused Implementer | Sustained reasoning over coupled invariants, absorbing runtime feedback until semantic convergence | gpt-6.1-sol (high); gpt-6-astra when the user explicitly selects it | Sonnet or Opus, chosen by the Controller per task difficulty |
-| Reviewer | Independently challenges a converged candidate and seeks cross-boundary counterevidence without adopting the author's framing | gpt-6.1-sol (high) | Opus |
-| Reasoning Specialist | Challenges the problem framing, causal model and decision basis | gpt-6.1-sol (high); gpt-6-astra when the user explicitly selects it | Opus |
+| Focused Implementer | Sustained reasoning over coupled invariants, absorbing runtime feedback until semantic convergence | gpt-6.3-astra (high) | Sonnet or Opus, chosen by the Controller per task difficulty |
+| Reviewer | Independently challenges a converged candidate and seeks cross-boundary counterevidence without adopting the author's framing | gpt-6.3-astra (high) | Opus |
+| Reasoning Specialist | Challenges the problem framing, causal model and decision basis | gpt-6.3-astra (high) | Opus |
 | Curator | Maintains selected durable knowledge and INDEX entries precisely from supplied material | gpt-6-luna (max) | Sonnet |
 | Verifier (Codex compatibility role) | Read-only check of acceptance evidence, modification boundaries and synchronization | gpt-6-luna (max) | — |
 

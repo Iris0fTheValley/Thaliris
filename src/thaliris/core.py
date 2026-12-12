@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Callable
 import uuid
@@ -200,17 +201,47 @@ def _repo_root(root: Path) -> Path:
     return root
 
 
+# A copied ContextVar can cross threads. Only the acquiring thread in this
+# process may reuse an OS lock, even when task selection was copied or forked.
+_context_locks = threading.local()
+
+
 @contextmanager
 def _lock(root: Path):
-    """Serialize context operations until the current holder releases the lock."""
-    with _file_lock(_safe(root, ".context/context.lock")):
+    """Serialize context operations, allowing nested calls on the same root."""
+    path = _safe(root, ".context/context.lock")
+    key = (os.getpid(), str(root.resolve(strict=True)), str(path))
+    held = getattr(_context_locks, "held", None)
+    if held is None:
+        _context_locks.held = held = set()
+    if key in held:
         yield
+        return
+    with _file_lock(path):
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
+
+
+@contextmanager
+def task_transaction(root: Path):
+    """Hold a selected project's lock across adapter checks, writes and checkpoint.
+
+    Synchronous, same-thread scope only. The adapter owns authorization, task
+    selection and error recovery. No checkpoint or rollback is implicit.
+    """
+    root = root.resolve(strict=True)
+    with _lock(root):
+        yield root
 
 
 @contextmanager
 def _file_lock(path: Path):
     """Hold an exclusive OS lock on ``path`` (created if needed) until release."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    owner_pid = os.getpid()
     handle = path.open("a+b")
     acquired = False
     overlap = None
@@ -231,7 +262,9 @@ def _file_lock(path: Path):
             if acquired and os.name == "nt":
                 if not _kernel32.UnlockFileEx(os_handle, 0, 1, 0, ctypes.byref(overlap)):
                     raise ctypes.WinError(ctypes.get_last_error())
-            elif acquired:
+            elif acquired and owner_pid == os.getpid():
+                # An inherited descriptor shares the parent's flock. Closing
+                # our copy is safe, but unlocking it would release theirs.
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally: handle.close()
@@ -845,43 +878,68 @@ def _surface_snapshot_identity(
             "mode": info.st_mode & 0o7777, "git_status": status}, observed_bytes
 
 
-def _surface_snapshot(root: Path) -> list[dict[str, object]] | str:
-    try:
-        proc = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=root, capture_output=True, check=False,
-                              timeout=GIT_TIMEOUT_SECONDS)
-    except (OSError, subprocess.SubprocessError):  # includes TimeoutExpired: the surface stays UNAVAILABLE
-        return "UNAVAILABLE"
-    if proc.returncode or not isinstance(proc.stdout, bytes) or len(proc.stdout) > SURFACE_MAX_BYTES:
-        return "UNAVAILABLE"
-    fields = proc.stdout.decode("utf-8", errors="surrogateescape").split("\0")
-    result: list[dict[str, object]] = []
-    total_file_bytes = 0
-    index = 0
-    while index < len(fields):
-        item = fields[index]
-        index += 1
-        if not item:
-            continue
+def _surface_entries(raw: bytes) -> list[tuple[str, str]] | None:
+    """Count complete porcelain records before doing any per-path I/O."""
+    if not raw:
+        return []
+    if len(raw) > SURFACE_MAX_BYTES or not raw.endswith(b"\0"):
+        return None
+    fields = iter(raw[:-1].decode("utf-8", errors="surrogateescape").split("\0"))
+    entries = []
+    for item in fields:
+        if len(entries) >= SURFACE_MAX_ENTRIES or len(item) < 4 or item[2] != " ":
+            return None
         status, path = item[:2], item[3:].replace("\\", "/")
         # Git's porcelain output marks an untracked directory (including an
         # embedded repository) with one trailing slash. Normalize that Git
         # boundary form before applying the stricter repo-relative validator.
         if status == "??" and path.endswith("/"):
             path = path[:-1]
-        if status[:1] in {"R", "C"} and index < len(fields):
+        if "R" in status or "C" in status:
             # Porcelain -z reports the current/destination path in this item
             # and the source/old path in the following field.
-            index += 1
-        if len(result) >= SURFACE_MAX_ENTRIES:
-            return "UNAVAILABLE"
-        _valid_relative(root, path)
-        try:
+            if not next(fields, None):
+                return None
+        entries.append((status, path))
+    return entries
+
+
+def _surface_snapshot(root: Path) -> list[dict[str, object]] | str:
+    try:
+        proc = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=root, capture_output=True, check=False,
+                              timeout=GIT_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError):  # includes TimeoutExpired: the surface stays UNAVAILABLE
+        return "UNAVAILABLE"
+    if proc.returncode or not isinstance(proc.stdout, bytes):
+        return "UNAVAILABLE"
+    entries = _surface_entries(proc.stdout)
+    if entries is None:
+        return "UNAVAILABLE"
+    result: list[dict[str, object]] = []
+    total_file_bytes = 0
+    try:
+        # Reject an obviously oversized set before hashing any of its prefix.
+        # Recheck paths and enforce the actual read budget below even if files change.
+        if len(entries) > 1:
+            estimated = 0
+            for _, path in entries:
+                _valid_relative(root, path)
+                try:
+                    info = root.joinpath(*path.split("/")).lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    estimated += info.st_size
+                    if info.st_size > SURFACE_MAX_FILE_BYTES or estimated > SURFACE_MAX_TOTAL_FILE_BYTES:
+                        return "UNAVAILABLE"
+        for status, path in entries:
+            _valid_relative(root, path)
             remaining = SURFACE_MAX_TOTAL_FILE_BYTES - total_file_bytes
             item_identity, observed_bytes = _surface_snapshot_identity(root, path, status, remaining)
-        except (OSError, _SurfaceFileTooLarge):
-            return "UNAVAILABLE"
-        total_file_bytes += observed_bytes
-        result.append(item_identity)
+            total_file_bytes += observed_bytes
+            result.append(item_identity)
+    except (OSError, _SurfaceFileTooLarge):
+        return "UNAVAILABLE"
     return sorted(result, key=lambda item: str(item["path"]))
 
 
@@ -1062,6 +1120,77 @@ def _check_archive_json(value: object) -> None:
         raise ValueError("state contains unsupported JSON value")
 
 
+_ROUTING_FIELDS = ("active_work", "pending_results")
+_ROUTING_ITEM_MAX = 4096
+
+
+def _routing_size(state: dict[str, object]) -> int:
+    routing = {field: state[field] for field in _ROUTING_FIELDS}
+    return len(json.dumps(routing, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _fit_routing(state: dict[str, object], supplied: dict[str, object], actor: str, *,
+                 initial_ids: set[str] | None = None) -> bool:
+    """Move only newly supplied prose into ordinary Records in the same transaction.
+
+    Preserve the position and cardinality of each list. Structured adapter payloads
+    (including active reservations and pending approvals), historical markers and
+    references must remain byte-for-byte comparable. Leave invalid or infeasible
+    inputs to the normal validator, which also checks stored ledgers without repair.
+    """
+    if not any(field in supplied for field in _ROUTING_FIELDS):
+        return False
+    for field in _ROUTING_FIELDS:
+        values = state[field]
+        if not isinstance(values, list) or len(values) > 64 or not all(isinstance(v, str) and v.strip() for v in values):
+            return False
+    size = _routing_size(state)
+    if size <= ROUTING_STATE_MAX_BYTES and all(len(v) <= _ROUTING_ITEM_MAX for f in _ROUTING_FIELDS for v in state[f]):
+        return False
+    # At start, sources have not yet passed state validation. Use the same IDs
+    # that were available when normalizing the caller's initial Records.
+    taken = _task_object_ids(state) if initial_ids is None else initial_ids
+    routing = {field: list(state[field]) for field in _ROUTING_FIELDS}
+    taken.update(v.removeprefix("record:") for values in routing.values() for v in values if v.startswith("record:"))
+    candidates = []
+    for field in _ROUTING_FIELDS:
+        if field not in supplied:
+            continue
+        for index, value in enumerate(state[field]):
+            required = len(value) > _ROUTING_ITEM_MAX
+            if value.lstrip().startswith(("{", "[", '"', "record:", "artifact:", "Archived reservation: ",
+                                          "Controller close decision: ")):
+                if required:
+                    return False
+                continue
+            base = f"routing.r{state['revision']}.{field[0]}{index}"
+            identifier = base
+            suffix = 1
+            while identifier in taken:
+                suffix += 1
+                identifier = f"{base}.{suffix}"
+            reference = f"record:{identifier}"
+            savings = len(json.dumps(value, ensure_ascii=False).encode("utf-8")) - len(reference) - 2
+            if savings > 0:
+                candidates.append((required, savings, field, index, identifier, reference))
+
+    # Mandatory per-item replacements first, then the largest encoded savings.
+    records = []
+    for required, savings, field, index, identifier, reference in sorted(candidates, reverse=True):
+        if not required and size <= ROUTING_STATE_MAX_BYTES:
+            break
+        records.append(_normalize_new_record(
+            {"id": identifier, "kind": "routing", "text": routing[field][index]},
+            producer=actor, revision=state["revision"], known_sources=set(), known_records=taken))
+        routing[field][index] = reference
+        size -= savings
+    if size > ROUTING_STATE_MAX_BYTES:
+        return False
+    state["records"].extend(records)
+    state.update(routing)
+    return bool(records)
+
+
 def _validate_state(root: Path, state: object) -> dict[str, object]:
     if isinstance(state, dict):
         _check_json({key: value for key, value in state.items() if key not in ("archive", "settled")})
@@ -1084,19 +1213,15 @@ def _validate_state(root: Path, state: object) -> dict[str, object]:
     milestone = state.get("current_milestone")
     if milestone is not None and (not isinstance(milestone, str) or len(milestone) > 128):
         raise ValueError("invalid milestone label")
-    for field in ("active_work", "pending_results"):
+    for field in _ROUTING_FIELDS:
         values = state.get(field)
         if isinstance(values, list) and len(values) > 64:
             raise _capacity_error(field, 64, len(values), recovery=(
                 f"the task state is unchanged; replace {field} with fewer entries in task-update, "
                 "or move long content into a Record or Artifact"))
-        if not isinstance(values, list) or not all(isinstance(item, str) and item.strip() and len(item) <= 4096 for item in values):
+        if not isinstance(values, list) or not all(isinstance(item, str) and item.strip() and len(item) <= _ROUTING_ITEM_MAX for item in values):
             raise ValueError(f"invalid {field}")
-    routing_bytes = len(json.dumps(
-        {"active_work": state["active_work"], "pending_results": state["pending_results"]},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8"))
+    routing_bytes = _routing_size(state)
     if routing_bytes > ROUTING_STATE_MAX_BYTES:
         raise _capacity_error(
             "active_work+pending_results", ROUTING_STATE_MAX_BYTES, routing_bytes, unit="UTF-8 bytes",
@@ -2915,6 +3040,15 @@ def _load_state(root: Path, *, active: bool = False) -> dict[str, object]:
     return state
 
 
+def task_state(root: Path) -> dict[str, object]:
+    """Load the selected, validated ledger at an already established root.
+
+    No Git discovery, live verification or status rendering. The snapshot
+    supplies no authority. Use task_transaction for a read-modify-write.
+    """
+    return _load_state(root.resolve(strict=True))
+
+
 def _task_object_ids(state: dict[str, object]) -> set[str]:
     """Return the single task-wide identity set for addressable objects (evicted ids stay reserved)."""
     return {
@@ -3103,6 +3237,7 @@ def task_start(root: Path, goal: str, milestone: str | None, input_file: str | N
             record = _normalize_new_record(item, producer=actor, revision=1, known_sources=source_ids, known_records=known)
             state["records"].append(record)
             known.add(str(record["id"]))
+        _fit_routing(state, partial, actor, initial_ids=known | source_ids)
         # Every new task gets its own ledger. The historical singleton is never
         # a vacant slot: its missing bytes may still belong to a recovery anchor.
         # New tasks have independent ledgers even when the old one is ACTIVE,
@@ -3116,11 +3251,20 @@ def task_start(root: Path, goal: str, milestone: str | None, input_file: str | N
     return result
 
 
-def task_update(root: Path, actor: str, base_revision: int, input_file: str | None) -> dict[str, object]:
+def _task_payload(input_file: str | dict[str, object] | None) -> dict[str, object]:
+    """Adapters may read blocking input before entering the transaction."""
+    if not isinstance(input_file, dict):
+        return _read_input(input_file)
+    payload = copy.deepcopy(input_file)
+    _check_json(payload)
+    return payload
+
+
+def task_update(root: Path, actor: str, base_revision: int, input_file: str | dict[str, object] | None) -> dict[str, object]:
     root = _repo_root(root)
     if not isinstance(actor, str) or not actor or type(base_revision) is not int:
         raise ValueError("invalid task update identity or revision")
-    partial = _read_input(input_file)
+    partial = _task_payload(input_file)
     allowed = {"records", "active_work", "pending_results", "evidence_refs", "current_milestone"}
     if not partial or set(partial) - allowed:
         raise ValueError("task-update accepts only mechanical ledger fields")
@@ -3156,6 +3300,8 @@ def task_update(root: Path, actor: str, base_revision: int, input_file: str | No
                 state[field] = partial[field]
                 changed.append(field)
         state["revision"] = base_revision + 1
+        if _fit_routing(state, partial, actor):
+            changed.append("records")
         _write_state(root, state)
     return _task_ack(state, changed)
 
@@ -3676,7 +3822,7 @@ def _append_continuity(
     root: Path,
     actor: str,
     base_revision: int | None,
-    input_file: str | None,
+    input_file: str | dict[str, object] | None,
     kind: str,
     *,
     parsed_payload: dict[str, object] | None = None,
@@ -3691,7 +3837,7 @@ def _append_continuity(
         _check_json(parsed_payload)
         payload = dict(parsed_payload)
     else:
-        payload = _read_input(input_file)
+        payload = _task_payload(input_file)
     if kind == "observations":
         from . import recovery
         if set(payload) == {"observations"} and isinstance(payload["observations"], list):
@@ -3887,7 +4033,7 @@ def task_observe(root: Path, actor: str, input_file: str | dict[str, object] | N
     return _append_continuity(root, actor, None, input_file, "observations", compact_evidence=compact_evidence)
 
 
-def task_judge(root: Path, actor: str, base_revision: int, input_file: str | None,
+def task_judge(root: Path, actor: str, base_revision: int, input_file: str | dict[str, object] | None,
                *, compact_evidence: bool = False, override_reason: str | None = None) -> dict[str, object]:
     """Append one judgment or a batch. ``override_reason`` applies to every judgment that carries none."""
     return _append_continuity(root, actor, base_revision, input_file, "judgments", compact_evidence=compact_evidence,
@@ -6243,12 +6389,12 @@ def _feature_sections(root: Path | None, state: dict[str, object], contract: dic
 
 
 
-def task_promote(root: Path, actor: str, base_revision: int, input_file: str | None) -> dict[str, object]:
+def task_promote(root: Path, actor: str, base_revision: int, input_file: str | dict[str, object] | None) -> dict[str, object]:
     """Persist exactly the model-selected records without epistemic adjudication."""
     root = _repo_root(root)
     if not isinstance(actor, str) or not actor:
         raise ValueError("invalid promotion identity")
-    payload = _read_input(input_file)
+    payload = _task_payload(input_file)
     if set(payload) - {"records", "index_update"} or "records" not in payload or not isinstance(payload["records"], list) or not payload["records"]:
         raise ValueError("task-promote requires a non-empty records list")
     with _lock(root):

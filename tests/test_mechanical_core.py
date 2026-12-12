@@ -1150,7 +1150,7 @@ def test_routing_state_has_one_small_total_byte_budget(tmp_path: Path) -> None:
     assert core.task_status(root)["Active Work"] == ["implement bounded status"]
 
     oversized = write_json(root.parent / "oversized.json", {
-        "active_work": ["a" * 4096, "b" * 4096],
+        "active_work": [json.dumps({"reservation": key * 4077}) for key in ("a", "b")],
         "pending_results": ["c"],
     })
     with pytest.raises(ValueError, match="store long content as a Record or Artifact"):

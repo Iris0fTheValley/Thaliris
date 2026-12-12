@@ -18,7 +18,7 @@ Thaliris 不另造 Agent Runtime，而是建在 Codex、DeepSeek Harness、Claud
 
 > **状态：Beta。** 在真实的复杂重构任务上，已经观察到实现者自主派发调查、Controller 发起独立审查、反证推动修复的完整链路。样本量还小，不足以证明普遍的质量或成本优势。见[实测观察](#实测观察)。
 >
-> **版本：** 本文描述各仓库 `main` 分支上的源码版本：Core 0.6.3、Codex adapter 0.5.7、Claude Code plugin 0.4.2、DSH plugin 0.3.2。版本号描述源码，不描述某台机器上的安装；仓库或磁盘上的文件更新，也不证明正在运行的 Host 已经加载新版本。
+> **源码版本** 为 [Core 0.6.4](pyproject.toml)。各适配器的当前版本见对应仓库 `main` 分支的包声明，分别为 [Codex](https://github.com/Iris0fTheValley/Thaliris-codex/blob/main/pyproject.toml)、[Claude Code](https://github.com/Iris0fTheValley/Thaliris-claude/blob/main/.claude-plugin/plugin.json) 和 [DSH](https://github.com/Iris0fTheValley/Thaliris-dsh/blob/main/package.json)。请单独核实本机安装版本和运行中的 Host 实际加载的版本。
 > [Core 0.6.2 发布说明](docs/releases/0.6.2.md)
 
 ## 为什么不止于上下文管理
@@ -113,14 +113,16 @@ Controller 必须同时具备以下能力，每一项都很重要：
 
 各角色需要的能力与推荐模型：
 
+使用 Astra（包括省略模型时的默认路由）需要用户在当前任务中明确授权。Controller 的模型由 Host 或用户选择。
+
 | 角色 | 需要的能力 | GPT（Codex） | Claude（Claude Code） |
 | --- | --- | --- | --- |
-| Controller | 上述六项；整合原始目标、验收标准与证据，判定产品验收 | gpt-6.1-sol（high 或以上）；用户明确选用时可用 gpt-6-astra | Opus |
+| Controller | 上述六项；整合原始目标、验收标准与证据，判定产品验收 | gpt-6.3-astra（high 或以上） | Opus |
 | Investigator | 在选定范围内广泛、准确地收集事实与来源，说明已覆盖与未覆盖范围 | gpt-6-luna（max） | Sonnet |
 | Implementer | 在已确定的方向内实现、验证并修复普通缺陷，直到确定性收敛 | gpt-6-luna（max） | Sonnet |
-| Focused Implementer | 对耦合的不变量持续推理，吸收运行反馈直到语义收敛 | gpt-6.1-sol（high）；用户明确选用时可用 gpt-6-astra | Sonnet 或 Opus，由 Controller 按任务难度选择 |
-| Reviewer | 独立挑战已收敛的候选，跨边界寻找反证，不被作者的框架带偏 | gpt-6.1-sol（high） | Opus |
-| Reasoning Specialist | 质疑问题框架、因果模型和决策依据 | gpt-6.1-sol（high）；用户明确选用时可用 gpt-6-astra | Opus |
+| Focused Implementer | 对耦合的不变量持续推理，吸收运行反馈直到语义收敛 | gpt-6.3-astra（high） | Sonnet 或 Opus，由 Controller 按任务难度选择 |
+| Reviewer | 独立挑战已收敛的候选，跨边界寻找反证，不被作者的框架带偏 | gpt-6.3-astra（high） | Opus |
+| Reasoning Specialist | 质疑问题框架、因果模型和决策依据 | gpt-6.3-astra（high） | Opus |
 | Curator | 依据选定材料精确整理长期知识与 INDEX | gpt-6-luna（max） | Sonnet |
 | Verifier（Codex 兼容角色） | 只读检查验收证据、修改边界与同步 | gpt-6-luna（max） | — |
 

@@ -1,6 +1,8 @@
 name: CI
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -9,6 +11,10 @@ on:
         required: false
         type: string
         default: ""
+# Only supersede earlier revisions of the same PR. Keep tag, main and manual runs independent.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
@@ -26,7 +32,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[test]'
-      - run: python -c "from pathlib import Path; Path('results').mkdir(exist_ok=True)"
       # Whole suite. Benchmark protocol and D11 collector tests need the pinned
       # Codex adapter and run in the benchmark-sources job instead.
       - name: Test suite
@@ -53,13 +58,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]'
       - run: python -m pip install --no-deps ./codex-adapter
-      - run: python -c "from pathlib import Path; Path('results').mkdir(exist_ok=True)"
-      - name: Benchmark protocol
-        if: ${{ !cancelled() }}
-        run: python -m pytest tests/test_benchmark_protocol.py --junitxml=results/benchmark-protocol.xml
-      - name: D11 collector
-        if: ${{ !cancelled() }}
-        run: python -m pytest tests/test_d11_collector.py --junitxml=results/d11-collector.xml
+      - name: Benchmark protocol and D11 collector
+        run: python -m pytest tests/test_benchmark_protocol.py tests/test_d11_collector.py --junitxml=results/benchmark.xml
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

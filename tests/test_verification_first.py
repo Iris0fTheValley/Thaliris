@@ -635,6 +635,36 @@ def test_claim_cap_keeps_contradicts_and_unknown_before_supports():
     assert {item["polarity"] for item in parsed["claims"]} == {"supports", "contradicts", "unknown"}
 
 
+def test_adapter_inputs_and_receipts_are_detached_from_committed_state(tmp_path):
+    root = project(tmp_path)
+    declare(root)
+    state = state_of(root)
+    message = block({"claims": [claim()]})
+    claims = core.ingest_claims(state, "H1", message)
+    assert claims["observations"] == ["H1.c1"]
+    saved = copy.deepcopy(state)
+    claims["observations"].clear()
+    assert state == saved
+
+    usage = core.set_handoff_usage(state, "H1", {"total_tokens": 7})
+    observation = {"id": "O1", "candidate": "C1", "handoff_id": "H1", "requirement_refs": ["R1"],
+                   "source_refs": ["S1"], "text": "found",
+                   "sources": [{"id": "S1", "kind": "test", "locator": "sample.py", "summary": "read"}]}
+    core.append_observations(state, [("implementer", observation)])
+    run = core._run_declared_check(root, state["checks"][0])
+    result, _ = core.record_check_run(root, state, "implementer", run)
+    closed = core.close_state(root, state, override_reason="exercise closure")
+    saved = copy.deepcopy(state)
+    usage.clear()
+    observation["sources"][0].clear()
+    observation["requirement_refs"].clear()
+    run["observed_files"].clear()
+    result.clear()
+    closed["closure"].clear()
+    assert state == saved
+    core._validate_state(root, state)
+
+
 def test_ingest_routes_claims_by_polarity(tmp_path):
     root = project(tmp_path)
     declare(root)

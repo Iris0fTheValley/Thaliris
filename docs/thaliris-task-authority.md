@@ -144,24 +144,23 @@ managed depth two with one active Scanner is unaffected.
 
 ## Ledger continuity (Core 0.5.3)
 
-Task state schemas form a forward chain: 7 (the base ledger), 8 (Controller-local
-evidence), 9 (the verification-first ledger: declared checks and their results,
-requirement kinds, typed claims, handoff usage, gate overrides), 10 (compact
-serialization and hot/cold archive segments with stubs), 11 (full eviction of settled
-objects) and 12 (cross-host foreign-runner handoffs, `foreign-runner` claim provenance and
-a usage `cost_basis`). Each schema is a valid subset of the next, so `_COMPATIBLE_PRIOR_SCHEMAS` lifts
-every supported prior version (6 through 11) step by
-step to the current one. A state is validated once under the rules of its own on-disk
-version, then lifted in memory only: reading never rewrites the ledger, so an external
+Core reads task state schemas 7 (the base ledger), 8 (Controller-local
+evidence), 9 (the verification-first ledger with checks, results, requirement
+kinds, typed claims, handoff usage and gate overrides), 10 (compact serialization
+and hot/cold archive segments with stubs), 11 (full eviction of settled objects)
+and 12 (cross-host foreign-runner handoffs, `foreign-runner` claim provenance and
+a usage `cost_basis`). Each schema is a valid subset of the next. Core validates the
+stored shape once before setting the current version in memory. Schema 6 uses
+the explicit conversion in `_COMPATIBLE_PRIOR_SCHEMAS` to reach the base shape
+before validation. Reading never rewrites the ledger, so an external
 anchor's recorded byte digest still matches and does not report
-`TASK_AUTHORITY_STATE_CHANGED`. Every write stores the current schema; the adapter then
+`TASK_AUTHORITY_STATE_CHANGED`. Every write stores the current schema. The adapter then
 checkpoints it as for any checked write. Task ID, goal, records, evidence and revision
-are unchanged by the lift. Only a schema newer than the running Core (and versions below
-the table, or malformed states) is refused with the `STATE_SCHEMA_INCOMPATIBLE`
-diagnostic; for a newer schema it carries `upgrade_required: true` and a
-`recovery_action` that names the upgrade, otherwise it names the adapter's recovery
-procedure and the expected sha256. An older Core refuses a ledger a newer Core wrote;
-backward reading is not supported.
+are unchanged by the lift. Unknown schema versions and failed conversions of legacy
+states return the `STATE_SCHEMA_INCOMPATIBLE` diagnostic. For a newer schema it
+carries `upgrade_required: true` and a `recovery_action` that names the upgrade.
+When recovery is available, the diagnostic names the adapter's recovery procedure
+and the expected sha256. An older Core refuses to read a newer schema.
 
 ### Capacity and the hot/cold archive (schemas 11 and 12)
 

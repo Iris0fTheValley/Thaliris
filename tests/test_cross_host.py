@@ -305,12 +305,27 @@ def test_sidecar_collision_and_claims_mismatch_leave_state_identical(tmp_path):
     result = "done\n" + BLOCK
     path = core._body_path(root, state["task_id"], hashlib.sha256(result.encode()).hexdigest())
     path.write_bytes(b"unknown result bytes")
+    held = core._handoff(state, "HX1")
     with pytest.raises(core.ThalirisError) as caught:
         core.record_foreign_result(state, "HX1", result, BLOCK, usage=USAGE, root=root)
     assert caught.value.code == "FOREIGN_BODY_UNAVAILABLE" and state == before and path.read_bytes() == b"unknown result bytes"
+    # A failed body write must leave existing adapter references untouched too.
+    assert held is core._handoff(state, "HX1") and held["run_state"] == "launched"
     path.unlink()
     recorded = core.task_foreign_result(root, "HX1", result, BLOCK, usage=USAGE)["foreign"]
     assert recorded["claims"]["supports"] == {"R1": 1}
+
+
+def test_foreign_receipt_cannot_mutate_the_recorded_usage_or_claims(tmp_path):
+    root = repo(tmp_path)
+    reserve(root)
+    core.task_foreign_launch(root, "HX1", session(), RELAY)
+    state = core._load_state(root)
+    result = core.record_foreign_result(state, "HX1", BLOCK, usage=USAGE, root=root)
+    saved = copy.deepcopy(state)
+    result["usage"].clear()
+    result["claims"]["observations"].clear()
+    assert state == saved
 
 
 def test_forged_or_incoherent_foreign_fields_are_refused_on_load(tmp_path):

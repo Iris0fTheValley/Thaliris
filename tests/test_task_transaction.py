@@ -116,6 +116,46 @@ def test_task_state_validates_without_git_and_never_caches(store, monkeypatch):
         core.task_state(store.root)
 
 
+def test_verification_uses_the_snapshot_that_passed_cas(store, monkeypatch):
+    path = core._state_path(store.root)
+    candidate = core.task_candidate_observation(store.root)
+    reads = []
+    real_open = Path.open
+
+    def counted(target, *args, **kwargs):
+        if target == path:
+            reads.append(target)
+        return real_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    core.task_record_verification(store.root, 1, "V1", "test", "PASS", "ok", observed_by="runner")
+    assert reads == [path]
+    stored = core.task_state(store.root)["verification_results"][0]
+    assert stored["candidate_identity"] == candidate["candidate_identity"]
+    assert stored["observed_at_revision"] == 1
+
+
+def test_failed_or_unversioned_edit_cannot_publish(store, monkeypatch):
+    root = store.root
+    monkeypatch.setattr(core, "_write_state", lambda *args: pytest.fail("unexpected publication"))
+    with core._edit_task(root, 1) as state:
+        state["pending_results"].append("discarded")
+    with pytest.raises(RuntimeError, match="interrupted"), core._edit_task(root, 1) as state:
+        state["revision"] += 1
+        raise RuntimeError("interrupted")
+    with pytest.raises(ValueError, match="revision transition"), core._edit_task(root, 1) as state:
+        state["revision"] += 2
+    assert store.check() and core.task_state(root)["pending_results"] == []
+
+
+def test_required_revision_cannot_be_omitted_by_continuity_callers(store):
+    for operation in (core.task_evidence_register, core.task_judge):
+        with pytest.raises(core.ThalirisError) as caught:
+            operation(store.root, "controller", None, {})
+        assert caught.value.code == errors.TASK_REVISION_CONFLICT
+    assert store.check()
+
+
 def test_nested_lock_is_root_specific_and_releases_on_failure(store, tmp_path, monkeypatch):
     real_lock = core._file_lock
     seen = []

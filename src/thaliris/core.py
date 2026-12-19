@@ -499,10 +499,8 @@ _STATE_NAME = ".context/state.json"
 # archive segments (``archive`` index and ``archived`` stubs), and 11 full eviction of settled objects
 # (eviction entries in ``archive`` and the ``settled`` table), and 12 cross-host managed children
 # (foreign-runner handoff fields, ``foreign-runner`` claim provenance and a usage ``cost_basis``).
-# Every earlier supported schema is a
-# valid subset of the next one, so promotion is a forward chain (``_COMPATIBLE_PRIOR_SCHEMAS``): a
-# state is read as the current schema in memory and is written as the current schema on its next
-# write. Only a schema newer than this code is refused (``STATE_SCHEMA_INCOMPATIBLE``: upgrade Core).
+# Supported shapes are additive. Validate the stored version's rules before setting the
+# current version in memory. Only pre-base shapes need an explicit conversion step.
 _BASE_SCHEMA_VERSION = 7
 _CONTROLLER_LOCAL_SCHEMA_VERSION = 8
 _VERIFICATION_SCHEMA_VERSION = 9
@@ -575,55 +573,25 @@ def _promote_state_6_to_7(raw: dict[str, object]) -> dict[str, object]:
     return {**raw, "schema_version": 7}
 
 
-def _promote_by_version(target: int):
-    """A step whose new schema only adds optional content: the old shape is valid as it is."""
-    def step(raw: dict[str, object]) -> dict[str, object]:
-        return {**raw, "schema_version": target}
-    step.__name__ = f"_promote_state_to_{target}"
-    return step
+_COMPATIBLE_PRIOR_SCHEMAS = {6: _promote_state_6_to_7}
 
 
-# Earlier on-disk schema versions this Core reads, mapped to the step that lifts a state by one
-# version. The chain runs up to the current schema, so every listed version is read as the current
-# schema in memory only and becomes the current version on its next write. Add an entry only when the
-# old shape is valid under the next version's rules (or the step makes it so); versions below the
-# first key and states that do not validate stay refused with the schema-mismatch diagnostic. The
-# disk is never touched by reading, so external byte digests (authority anchors) are unaffected.
-_COMPATIBLE_PRIOR_SCHEMAS = {
-    6: _promote_state_6_to_7,
-    _BASE_SCHEMA_VERSION: _promote_by_version(_CONTROLLER_LOCAL_SCHEMA_VERSION),
-    _CONTROLLER_LOCAL_SCHEMA_VERSION: _promote_by_version(_VERIFICATION_SCHEMA_VERSION),
-    _VERIFICATION_SCHEMA_VERSION: _promote_by_version(_ARCHIVE_SCHEMA_VERSION),
-    _ARCHIVE_SCHEMA_VERSION: _promote_by_version(_EVICTION_SCHEMA_VERSION),
-    _EVICTION_SCHEMA_VERSION: _promote_by_version(_CROSS_HOST_SCHEMA_VERSION),
-}
-
-
-def _promoted_prior_state(root: Path, raw: object) -> dict[str, object] | None:
-    """The validated current-schema form of a compatible older state, else None (refuse as before).
-
-    The state is validated once, at the first supported version the chain reaches (its own version
-    for 7-9, so version-specific rules still hold for the bytes on disk), then lifted to the current
-    schema. Lifting only changes ``schema_version``.
-    """
+def _legacy_state(root: Path, raw: object) -> dict[str, object] | None:
+    """Validate a pre-base shape under the first supported schema, or leave it for recovery."""
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int:
         return None
     version = raw["schema_version"]
-    if version >= _STATE_SCHEMA_VERSION or any(step not in _COMPATIBLE_PRIOR_SCHEMAS for step in range(version, _STATE_SCHEMA_VERSION)):
+    if version >= _BASE_SCHEMA_VERSION:
         return None
-    lifted: dict[str, object] = raw
-    validated = False
     try:
-        for step in range(version, _STATE_SCHEMA_VERSION):
-            if not validated and step in _SUPPORTED_SCHEMAS:
-                _validate_state(root, lifted)
-                validated = True
-            lifted = _COMPATIBLE_PRIOR_SCHEMAS[step](lifted)
-        if not validated:
-            _validate_state(root, lifted)
+        for step in range(version, _BASE_SCHEMA_VERSION):
+            convert = _COMPATIBLE_PRIOR_SCHEMAS.get(step)
+            if convert is None:
+                return None
+            raw = convert(raw)
+        return _validate_state(root, raw)
     except ValueError:
         return None
-    return lifted
 
 
 class TaskStateSchemaIncompatible(ValueError):
@@ -743,14 +711,11 @@ def task_state_schema_diagnostic(root: Path) -> dict[str, object] | None:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > STATE_MAX_BYTES:
         return None
     try:
-        with path.open("rb") as stream:
-            raw_bytes = stream.read(STATE_MAX_BYTES + 1)
-        if len(raw_bytes) > STATE_MAX_BYTES:
-            return None
+        raw_bytes = read_state_bytes(path)
         raw = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ThalirisError):
         return None
-    if _promoted_prior_state(root, raw) is not None:
+    if _legacy_state(root, raw) is not None:
         return None
     return _task_state_schema_diagnostic(raw, raw_bytes)
 
@@ -1200,7 +1165,7 @@ def _validate_state(root: Path, state: object) -> dict[str, object]:
     if not isinstance(state, dict):
         raise ValueError("invalid task state schema")
     if (set(state) - {"evidence_continuity"} - _SCHEMA9_STATE_FIELDS - _SCHEMA10_STATE_FIELDS - _SCHEMA11_STATE_FIELDS != _STATE_FIELDS
-            or state.get("schema_version") not in _SUPPORTED_SCHEMAS):
+            or type(state.get("schema_version")) is not int or state["schema_version"] not in _SUPPORTED_SCHEMAS):
         raise ValueError("invalid task state schema")
     if type(state.get("revision")) is not int or state["revision"] < 1:
         raise ValueError("invalid task state revision")
@@ -3013,22 +2978,20 @@ def _load_state(root: Path, *, active: bool = False) -> dict[str, object]:
     if path.stat().st_size > STATE_MAX_BYTES:
         raise ThalirisError(_errors.TASK_STATE_INVALID, "task state exceeds 512 KiB")
     try:
-        with path.open("rb") as stream:
-            raw_bytes = stream.read(STATE_MAX_BYTES + 1)
-        if len(raw_bytes) > STATE_MAX_BYTES:
-            raise ThalirisError(_errors.TASK_STATE_INVALID, "task state exceeds 512 KiB")
+        raw_bytes = read_state_bytes(path)
         raw = json.loads(raw_bytes.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise ThalirisError(_errors.TASK_STATE_INVALID, "invalid task state JSON") from exc
     except UnicodeDecodeError as exc:
         raise ThalirisError(_errors.TASK_STATE_INVALID, "invalid task state encoding") from exc
-    state = _promoted_prior_state(root, raw)
+    state = _legacy_state(root, raw)
     if state is None:
         incompatible = _task_state_schema_diagnostic(raw, raw_bytes)
         if incompatible is not None:
             task_id = raw.get("task_id") if isinstance(raw, dict) and isinstance(raw.get("task_id"), str) else None
             raise TaskStateSchemaIncompatible(incompatible, task_id)
         state = _validate_state(root, raw)
+    state["schema_version"] = _STATE_SCHEMA_VERSION
     if selected_task(root) is not None and state["task_id"] != selected_task(root):
         raise ThalirisError(_errors.TASK_IDENTITY_CONFLICT, "task identity conflict",
                             details={"selected_task_id": selected_task(root), "task_id": state["task_id"]})
@@ -3268,9 +3231,7 @@ def task_update(root: Path, actor: str, base_revision: int, input_file: str | di
     allowed = {"records", "active_work", "pending_results", "evidence_refs", "current_milestone"}
     if not partial or set(partial) - allowed:
         raise ValueError("task-update accepts only mechanical ledger fields")
-    with _lock(root):
-        state = _load_state(root, active=True)
-        check_revision(state, base_revision)
+    with _edit_task(root, base_revision) as state:
         changed: list[str] = []
         if "evidence_refs" in partial:
             additions = partial["evidence_refs"]
@@ -3302,7 +3263,6 @@ def task_update(root: Path, actor: str, base_revision: int, input_file: str | di
         state["revision"] = base_revision + 1
         if _fit_routing(state, partial, actor):
             changed.append("records")
-        _write_state(root, state)
     return _task_ack(state, changed)
 
 
@@ -3818,6 +3778,32 @@ def check_revision(state: dict[str, object], base_revision: object) -> None:
         raise revision_conflict(state, base_revision)
 
 
+@contextmanager
+def _edit_task(root: Path, base_revision: int | None, *, optional_revision: bool = False,
+               allow_done: bool = False, expected_task_id: str | None = None):
+    """Publish one successful revision of an existing task under its project lock.
+
+    The mutation owns its revision bump, including when called directly by an
+    adapter. An unchanged revision discards the private working state (a no-op
+    may have rehydrated a handoff). DONE may be inspected but never changed.
+    """
+    with _lock(root):
+        state = _load_state(root, active=not allow_done)
+        if expected_task_id is not None and state["task_id"] != expected_task_id:
+            raise ThalirisError(_errors.TASK_IDENTITY_CONFLICT, "task revision conflict",
+                                details={"expected_task_id": expected_task_id, "task_id": state["task_id"]})
+        if base_revision is not None or not optional_revision:
+            check_revision(state, base_revision)
+        revision, status = state["revision"], state["status"]
+        yield state
+        if type(state["revision"]) is not int or state["revision"] not in (revision, revision + 1):
+            raise ValueError("invalid task revision transition")
+        if state["revision"] != revision:
+            if status != "ACTIVE":
+                raise ThalirisError(_errors.TASK_NOT_ACTIVE, "current task is not ACTIVE")
+            _write_state(root, state)
+
+
 def _append_continuity(
     root: Path,
     actor: str,
@@ -3825,19 +3811,12 @@ def _append_continuity(
     input_file: str | dict[str, object] | None,
     kind: str,
     *,
-    parsed_payload: dict[str, object] | None = None,
     compact_evidence: bool = False,
     override_reason: str | None = None,
 ) -> dict[str, object]:
     root = _repo_root(root)
     _bounded_label(actor, "continuity actor")
-    if parsed_payload is not None:
-        if kind != "observations" or input_file is not None or not isinstance(parsed_payload, dict):
-            raise ValueError("inline continuity payload is only supported for observations")
-        _check_json(parsed_payload)
-        payload = dict(parsed_payload)
-    else:
-        payload = _task_payload(input_file)
+    payload = _task_payload(input_file)
     if kind == "observations":
         from . import recovery
         if set(payload) == {"observations"} and isinstance(payload["observations"], list):
@@ -3847,13 +3826,9 @@ def _append_continuity(
             payload = recovery.normalize_observation(root, payload)
     if override_reason is not None:
         payload = _with_override_reason(payload, kind, override_reason)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        if base_revision is not None:
-            check_revision(state, base_revision)
+    with _edit_task(root, base_revision, optional_revision=kind == "observations") as state:
         observed = len(state.get("evidence_continuity", {}).get("observations", []))
         appended = _append_continuity_state(state, actor, payload, kind, root=root)
-        _write_state(root, state)
     response = (task_write_response(state, ["evidence_continuity"], appended=appended) if compact_evidence
                 else _task_ack(state, ["evidence_continuity"]))
     if kind == "judgments":
@@ -3923,6 +3898,28 @@ def append_observations(state: dict[str, object], entries: list[tuple[str, dict[
     return _append_continuity_items(state, [("observations", actor, payload) for actor, payload in entries])
 
 
+@contextmanager
+def _stage_ledger(state: dict[str, object]):
+    """Isolate a compound in-memory mutation until all its steps succeed.
+
+    Replace top-level fields and archive entries wholesale. Continuity lists
+    and sources are append-only except for rehydration. Only handoffs receive
+    field updates, and their nested values (usage, claims) are replaced whole.
+    Keep existing evidence bodies shared and read-only, even on failure.
+    """
+    draft = dict(state)
+    draft["evidence_refs"] = list(state["evidence_refs"])
+    if "evidence_continuity" in state:
+        draft["evidence_continuity"] = {
+            name: [dict(row) for row in rows] if name == "handoffs" else list(rows)
+            for name, rows in state["evidence_continuity"].items()
+        }
+    yield draft
+    # Rehydrating the final evicted item may remove archive and settled.
+    state.clear()
+    state.update(draft)
+
+
 def _continuity_referents(state: dict[str, object], additions: list[tuple[str, str | None, object]]) -> list[tuple[str, str]]:
     """Evicted objects whose fields new continuity additions are checked against: the handoff of a new
     observation, the parent of a new handoff and the judgments a new judgment addresses."""
@@ -3951,63 +3948,47 @@ def _append_continuity_items(state: dict[str, object], additions: list[tuple[str
     Evicted objects the additions are checked against are re-hydrated first (see
     ``_continuity_referents``); on any error ``state`` is left unchanged.
     """
-    wanted = _continuity_referents(state, additions)
-    if not wanted:
-        return _append_continuity_hot(state, additions, bump=bump, trusted=trusted)
-    snapshot = copy.deepcopy(state)
-    try:
-        _rehydrate_from_state(state, wanted)
-        return _append_continuity_hot(state, additions, bump=bump, trusted=trusted)
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
-
-
-def _append_continuity_hot(state: dict[str, object], additions: list[tuple[str, str | None, object]],
-                           *, bump: bool = True, trusted: bool = False) -> list[str]:
-    stamp = state["revision"] + 1
-    evidence_refs = copy.deepcopy(state["evidence_refs"])
-    data = copy.deepcopy(state["evidence_continuity"]) if "evidence_continuity" in state else {name: [] for name in _CONTINUITY_KINDS}
-    known_sources = {item["id"] for item in evidence_refs} | _known_ids(state, "evidence_refs")
-    appended: list[str] = []
-    for batch_index, (kind, actor, value) in enumerate(additions):
-        index = len(data[kind])
-        if not isinstance(value, dict):
-            raise _continuity_error(_errors.CONTINUITY_INVALID, "invalid continuity object", kind, index, value,
-                                    expected="a JSON object", extra={"batch_index": batch_index})
-        item = dict(value)
-        if "revision" in item:
-            raise _continuity_error(_errors.CONTINUITY_INVALID, "continuity objects carry no revision field", kind, index, item,
-                                    field="revision", expected="omitted", extra={"batch_index": batch_index})
-        assigned = sorted(_CORE_ASSIGNED_CONTINUITY_FIELDS[kind] & item.keys())
-        if kind == "observations" and item.get("provenance") in (MECHANISM_PRODUCER, FOREIGN_RUNNER_PROVENANCE):
-            assigned.append("provenance")
-        if assigned and not trusted:
-            raise _continuity_error(_errors.CONTINUITY_INVALID, "continuity field is assigned by Core", kind, index, item,
-                                    field=assigned[0], expected="omitted", extra={"batch_index": batch_index, "fields": assigned})
-        if kind in {"observations", "judgments"}:
-            if kind == "observations" and "sources" in item:
-                sources = item.pop("sources")
-                if not isinstance(sources, list):
-                    raise ValueError("invalid observation sources")
-                for source in sources:
-                    _evidence_ref(source, known_sources)
-                    evidence_refs.append(source)
-                    known_sources.add(source["id"])
-            if {"task_id", "producer"} & set(item):
-                raise ValueError("continuity producer and task are assigned by Core")
-            item = {**item, "task_id": state["task_id"], "producer": actor}
-        data[kind].append(item)
-        appended.append(item.get("id"))
-    candidate = {**state, "evidence_refs": evidence_refs, "evidence_continuity": data}
-    schema = max(state["schema_version"], _feature_schema(candidate))
-    _validate_continuity({**candidate, "schema_version": schema})
-    state["schema_version"] = schema
-    state["evidence_refs"] = evidence_refs
-    state["evidence_continuity"] = data
-    if bump:
-        state["revision"] = stamp
+    with _stage_ledger(state) as draft:
+        _rehydrate_from_state(draft, _continuity_referents(draft, additions))
+        data = _continuity(draft)
+        known_sources = _known_ids(draft, "evidence_refs")
+        appended: list[str] = []
+        for batch_index, (kind, actor, value) in enumerate(additions):
+            index = len(data[kind])
+            if not isinstance(value, dict):
+                raise _continuity_error(_errors.CONTINUITY_INVALID, "invalid continuity object", kind, index, value,
+                                        expected="a JSON object", extra={"batch_index": batch_index})
+            # Existing bodies are shared across drafts. Detach each new input
+            # (including nested references and embedded sources) on entry.
+            item = copy.deepcopy(dict(value))
+            if "revision" in item:
+                raise _continuity_error(_errors.CONTINUITY_INVALID, "continuity objects carry no revision field", kind, index, item,
+                                        field="revision", expected="omitted", extra={"batch_index": batch_index})
+            assigned = sorted(_CORE_ASSIGNED_CONTINUITY_FIELDS[kind] & item.keys())
+            if kind == "observations" and item.get("provenance") in (MECHANISM_PRODUCER, FOREIGN_RUNNER_PROVENANCE):
+                assigned.append("provenance")
+            if assigned and not trusted:
+                raise _continuity_error(_errors.CONTINUITY_INVALID, "continuity field is assigned by Core", kind, index, item,
+                                        field=assigned[0], expected="omitted", extra={"batch_index": batch_index, "fields": assigned})
+            if kind in {"observations", "judgments"}:
+                if kind == "observations" and "sources" in item:
+                    sources = item.pop("sources")
+                    if not isinstance(sources, list):
+                        raise ValueError("invalid observation sources")
+                    for source in sources:
+                        _evidence_ref(source, known_sources)
+                        draft["evidence_refs"].append(source)
+                        known_sources.add(source["id"])
+                if {"task_id", "producer"} & set(item):
+                    raise ValueError("continuity producer and task are assigned by Core")
+                item = {**item, "task_id": draft["task_id"], "producer": actor}
+            data[kind].append(item)
+            appended.append(item.get("id"))
+        if draft["schema_version"] < _STATE_SCHEMA_VERSION:
+            draft["schema_version"] = max(draft["schema_version"], _feature_schema(draft))
+        _validate_continuity(draft)
+        if bump:
+            draft["revision"] += 1
     return appended
 
 
@@ -4026,9 +4007,7 @@ def _register_evidence_handoff(state: dict[str, object], record: dict[str, objec
 
 def task_observe(root: Path, actor: str, input_file: str | dict[str, object] | None,
                  *, compact_evidence: bool = False) -> dict[str, object]:
-    if isinstance(input_file, dict):
-        return _append_continuity(root, actor, None, None, "observations", parsed_payload=input_file, compact_evidence=compact_evidence)
-    if input_file is not None and not isinstance(input_file, str):
+    if input_file is not None and not isinstance(input_file, (str, dict)):
         raise ValueError("invalid observation input")
     return _append_continuity(root, actor, None, input_file, "observations", compact_evidence=compact_evidence)
 
@@ -4233,12 +4212,9 @@ def task_status(root: Path, evidence_offset: int = 0, *, view: str = "full",
     root = _repo_root(root)
     recorded: list[str] = []
     if record_tamper:
-        with _lock(root):
-            state = _load_state(root)
+        with _edit_task(root, None, optional_revision=True, allow_done=True) as state:
             if state["status"] == "ACTIVE" and state.get("checks"):
                 recorded = record_check_tamper(root, state)
-                if recorded:
-                    _write_state(root, state)
     else:
         state = _load_state(root)
     packet = _task_status_packet(state, evidence_offset, view=view, since_revision=since_revision, root=root, contract=contract)
@@ -4253,9 +4229,7 @@ def task_artifact(root: Path, base_revision: int, artifact_id: str, path: str, s
         raise ValueError("invalid artifact registrar")
     draft: dict[str, object] = {"id": artifact_id, "path": path, "summary": summary}
     _artifact_ref(root, draft, require_target=True)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        check_revision(state, base_revision)
+    with _edit_task(root, base_revision) as state:
         if artifact_id in _task_object_ids(state):
             raise ValueError("task object id already exists")
         known_sources = _known_ids(state, "evidence_refs")
@@ -4286,14 +4260,16 @@ def task_artifact(root: Path, base_revision: int, artifact_id: str, path: str, s
         state["artifact_refs"].append(artifact)
         _artifact_activity(state["artifact_refs"])
         state["revision"] = base_revision + 1
-        _write_state(root, state)
     return _task_ack(state, ["artifact_refs"])
 
 
 def task_candidate_observation(root: Path) -> dict[str, object]:
     """Return candidate identity facts without deciding what testing is sufficient."""
     root = _repo_root(root)
-    state = _load_state(root, active=True)
+    return _candidate_observation(root, _load_state(root, active=True))
+
+
+def _candidate_observation(root: Path, state: dict[str, object]) -> dict[str, object]:
     delta = _surface_delta(root, state["task_surface_baseline"])
     candidate = {
         "task_id": state["task_id"],
@@ -4312,9 +4288,7 @@ def task_candidate_observation(root: Path) -> dict[str, object]:
 def task_record_verification(root: Path, base_revision: int, result_id: str, kind: str, outcome: str, summary: str, source_refs: list[str] | None = None, *, observed_by: str, source_paths: list[str] | None = None) -> dict[str, object]:
     """Append a mechanical execution observation; it grants no close authority."""
     root = _repo_root(root)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        check_revision(state, base_revision)
+    with _edit_task(root, base_revision) as state:
         if result_id in _task_object_ids(state):
             raise ValueError("task object id already exists")
         if source_refs is not None and source_paths is not None:
@@ -4327,7 +4301,7 @@ def task_record_verification(root: Path, base_revision: int, result_id: str, kin
         for path in paths:
             _valid_relative(root, path)
         observed_files = [_surface_identity(root, path, "OBSERVED") for path in sorted(set(paths))]
-        candidate = task_candidate_observation(root)
+        candidate = _candidate_observation(root, state)
         material = {
             "id": result_id,
             "kind": kind,
@@ -4347,7 +4321,6 @@ def task_record_verification(root: Path, base_revision: int, result_id: str, kin
         _verification_result(observation)
         state["verification_results"].append(observation)
         state["revision"] = base_revision + 1
-        _write_state(root, state)
     return _task_ack(state, ["verification_results"])
 
 
@@ -4359,14 +4332,8 @@ def task_close(root: Path, base_revision: int, *, expected_task_id: str | None =
     requirement with its latest judgment. DONE is not product acceptance.
     """
     root = _repo_root(root)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        if expected_task_id is not None and state["task_id"] != expected_task_id:
-            raise ThalirisError(_errors.TASK_IDENTITY_CONFLICT, "task revision conflict",
-                                details={"expected_task_id": expected_task_id, "task_id": state["task_id"]})
-        check_revision(state, base_revision)
+    with _edit_task(root, base_revision, expected_task_id=expected_task_id) as state:
         extras = close_state(root, state, override_reason=override_reason, actor=actor)
-        _write_state(root, state)
     return {**_task_ack(state, ["status", *extras.pop("changed")]), **extras}
 
 
@@ -5110,12 +5077,8 @@ def task_check(root: Path, actor: str, base_revision: int, input_file: str | dic
     """Declare or supersede checks under strict revision CAS (see ``declare_checks``)."""
     root = _repo_root(root)
     payload = dict(input_file) if isinstance(input_file, dict) else _read_input(input_file)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        check_revision(state, base_revision)
+    with _edit_task(root, base_revision) as state:
         written = declare_checks(root, state, actor, payload, supersede=supersede)
-        if written:
-            _write_state(root, state)
     declared = {str(item["id"]): item for item in state.get("checks", [])}
     return {**_task_ack(state, ["checks"] if written else []), "declared": written,
             "checks": [{"id": identifier, "declaration": declared[identifier]["declaration"],
@@ -5234,19 +5197,14 @@ def record_check_run(root: Path, state: dict[str, object], actor: str, run: dict
     drop = {str(item["id"]) for item in earlier[:-(CHECK_RESULT_HISTORY - 1)]} if len(earlier) >= CHECK_RESULT_HISTORY else set()
     kept = [({**item, "output_tail": None} if item.get("check_id") == declaration["id"] else item)
             for item in state["verification_results"] if str(item["id"]) not in drop]
-    snapshot = copy.deepcopy(state)
-    try:
+    with _stage_ledger(state) as draft:
         # Evicted results of this check older than the kept history are dropped as hot ones are.
-        _forget_check_runs(state, str(declaration["id"]), number - (CHECK_RESULT_HISTORY - 1))
-        state["verification_results"] = kept + [result]
-        state["schema_version"] = max(state["schema_version"], _VERIFICATION_SCHEMA_VERSION)
-        view = verification_view(root, state, tree=str(run["tree_identity"]))
-        mechanical = record_check_tamper(root, state, view=view, bump=False)
-        state["revision"] += 1
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
+        _forget_check_runs(draft, str(declaration["id"]), number - (CHECK_RESULT_HISTORY - 1))
+        draft["verification_results"] = kept + [copy.deepcopy(result)]
+        draft["schema_version"] = max(draft["schema_version"], _VERIFICATION_SCHEMA_VERSION)
+        view = verification_view(root, draft, tree=str(run["tree_identity"]))
+        mechanical = record_check_tamper(root, draft, view=view, bump=False)
+        draft["revision"] += 1
     return result, mechanical
 
 
@@ -5264,18 +5222,12 @@ def task_verify(root: Path, actor: str, check_id: str, *, base_revision: int | N
     root = _repo_root(root)
     _bounded_label(actor, "verification actor")
     _refuse_reserved_actor(actor)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        if base_revision is not None:
-            check_revision(state, base_revision)
+    with _edit_task(root, base_revision, optional_revision=True) as state:
         declaration = copy.deepcopy(_declared_check(state, check_id))
     run = _run_declared_check(root, declaration)
     with _lock(root):
-        state = _load_state(root, active=True)
-        if base_revision is not None:
-            check_revision(state, base_revision)
-        result, mechanical = record_check_run(root, state, actor, run)
-        _write_state(root, state)
+        with _edit_task(root, base_revision, optional_revision=True) as state:
+            result, mechanical = record_check_run(root, state, actor, run)
         standing = next(entry for entry in verification_view(root, state, tree=str(run["tree_identity"]))["checks"]
                         if entry["id"] == declaration["id"])
     changed = ["verification_results"] + (["evidence_continuity"] if mechanical else [])
@@ -5352,16 +5304,15 @@ def close_state(root: Path | None, state: dict[str, object], *, override_reason:
     if actor is not None:
         _bounded_label(actor, "close actor")
     extras: dict[str, object] = {"changed": []}
-    snapshot = copy.deepcopy(state)
-    try:
-        satisfied = {ref for ref, item in _latest_requirement_judgments(state).items() if item["outcome"] == "satisfied"}
-        unchecked = [_no_check_entry(ref) for ref in sorted(_unchecked_compiled(state) & satisfied)]
-        if state.get("checks") or unchecked:
-            view = verification_view(root, state) if state.get("checks") else {"tree_identity": None, "checks": []}
+    with _stage_ledger(state) as draft:
+        satisfied = {ref for ref, item in _latest_requirement_judgments(draft).items() if item["outcome"] == "satisfied"}
+        unchecked = [_no_check_entry(ref) for ref in sorted(_unchecked_compiled(draft) & satisfied)]
+        if draft.get("checks") or unchecked:
+            view = verification_view(root, draft) if draft.get("checks") else {"tree_identity": None, "checks": []}
             blocking = [_gate_entry(entry) for entry in view["checks"] if entry["status"] != "green"] + unchecked
             if blocking and override_reason is None:
                 raise _withheld("close", view, {"checks": blocking[:STATUS_CHECKS_MAX], "checks_total": len(blocking)})
-            mechanical = record_check_tamper(root, state, view=view, bump=False) if root is not None and state.get("checks") else []
+            mechanical = record_check_tamper(root, draft, view=view, bump=False) if root is not None and draft.get("checks") else []
             closure: dict[str, object] = {"gate": "overridden" if blocking else "clear", "tree_identity": (
                 view["tree_identity"] or (tree_identity(root) if root is not None else TREE_UNKNOWN))}
             if blocking:
@@ -5369,19 +5320,15 @@ def close_state(root: Path | None, state: dict[str, object], *, override_reason:
                 closure["overridden_checks"] = blocking
             if actor is not None:
                 closure["by"] = actor
-            state["closure"] = closure
-            state["schema_version"] = max(state["schema_version"], _VERIFICATION_SCHEMA_VERSION)
+            draft["closure"] = copy.deepcopy(closure)
+            draft["schema_version"] = max(draft["schema_version"], _VERIFICATION_SCHEMA_VERSION)
             extras["closure"] = closure
             extras["changed"] = ["closure"] + (["evidence_continuity"] if mechanical else [])
             if mechanical:
                 extras["mechanical_observations"] = mechanical
-        state["status"] = "DONE"
-        state["revision"] += 1
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
-    extras.update(surfaced_requirements(state))
+        draft["status"] = "DONE"
+        draft["revision"] += 1
+        extras.update(surfaced_requirements(draft))
     return extras
 
 
@@ -5448,7 +5395,8 @@ def ingest_claims(state: dict[str, object], handoff_id: str, text: object) -> di
     handoff = _handoff(state, handoff_id, rehydrate=False)
     if "executor_host" in handoff:
         return _foreign_ingest_refusal(handoff)
-    return _ingest_claims(state, _handoff(state, handoff_id), parse_claim_block(text))
+    with _stage_ledger(state) as draft:
+        return _ingest_claims(draft, _handoff(draft, handoff_id), parse_claim_block(text))
 
 
 def _ingest_claims(state: dict[str, object], handoff: dict[str, object], parsed: dict[str, object],
@@ -5458,82 +5406,76 @@ def _ingest_claims(state: dict[str, object], handoff: dict[str, object], parsed:
         return {"handoff_id": handoff["id"], "status": prior["status"], "already_ingested": True, "changed": False,
                 "observations": [], "unassigned": [], "supports": _support_counts(prior.get("supports", [])), "duplicates": 0,
                 "total": prior.get("total", 0), "truncated": prior.get("truncated", False), "invalid": prior.get("invalid", 0)}
-    snapshot = copy.deepcopy(state)
     response: dict[str, object] = {"handoff_id": handoff["id"], "status": parsed["status"], "already_ingested": False, "changed": True,
                                    "observations": [], "unassigned": [], "supports": {}, "duplicates": 0,
                                    "total": parsed["total"], "truncated": parsed["truncated"], "invalid": parsed["invalid"]}
-    try:
-        additions: list[tuple[str, str | None, object]] = []
-        if parsed["status"] != "present":
-            marker: dict[str, object] = {"status": parsed["status"]}
-            if parsed["status"] == "malformed" and parsed["error"]:
-                marker["error"] = str(parsed["error"])[:200]
-        else:
-            data = state["evidence_continuity"]
-            judgments = data["judgments"]
-            incorporated = {(judgment["requirement_ref"], ref) for judgment in judgments for ref in judgment["observation_refs"]}
-            cited = {ref for judgment in judgments for ref in judgment["observation_refs"]}
-            adverse = {}
-            for observation in data["observations"]:
-                if "claim" not in observation or observation["candidate"] != handoff["candidate"]:
-                    continue
-                refs = observation["requirement_refs"]
-                still_open = any((ref, observation["id"]) not in incorporated for ref in refs) if refs else observation["id"] not in cited
-                if still_open:
-                    claim = observation["claim"]
-                    adverse[(claim["requirement"], claim["evidence"], claim["polarity"], bool(refs))] = observation["id"]
-            counted = {(support["requirement"], support["evidence"]) for other in data["handoffs"]
-                       if other["candidate"] == handoff["candidate"] and other.get("claims", {}).get("status") == "present"
-                       for support in other["claims"]["supports"]}
-            # Supports already counted on evicted handoffs of this candidate (dedupe keys in the index).
-            evicted_keys = _archive_totals(state).support_keys.get(str(handoff["candidate"]), set()) if _eviction_entries(state) else set()
-            declared = {str(check["id"]) for check in state.get("checks", [])}
-            supports: list[dict[str, object]] = []
-            pending: list[dict[str, object]] = []
-            duplicates = 0
-            for claim in parsed["claims"]:
-                assigned = claim["requirement"] in handoff["requirement_refs"]
-                if assigned and claim["polarity"] == "supports":
-                    key = (claim["requirement"], claim["evidence"])
-                    if key in counted or (evicted_keys and _support_key(handoff["candidate"], claim["requirement"], claim["evidence"]) in evicted_keys):
-                        duplicates += 1
-                    else:
-                        counted.add(key)
-                        supports.append({"requirement": claim["requirement"], "evidence": claim["evidence"], "basis": claim["basis"]})
-                    continue
-                key = (claim["requirement"], claim["evidence"], claim["polarity"], assigned)
-                if key in adverse:
+    additions: list[tuple[str, str | None, object]] = []
+    if parsed["status"] != "present":
+        marker: dict[str, object] = {"status": parsed["status"]}
+        if parsed["status"] == "malformed" and parsed["error"]:
+            marker["error"] = str(parsed["error"])[:200]
+    else:
+        data = state["evidence_continuity"]
+        judgments = data["judgments"]
+        incorporated = {(judgment["requirement_ref"], ref) for judgment in judgments for ref in judgment["observation_refs"]}
+        cited = {ref for judgment in judgments for ref in judgment["observation_refs"]}
+        adverse = {}
+        for observation in data["observations"]:
+            if "claim" not in observation or observation["candidate"] != handoff["candidate"]:
+                continue
+            refs = observation["requirement_refs"]
+            still_open = any((ref, observation["id"]) not in incorporated for ref in refs) if refs else observation["id"] not in cited
+            if still_open:
+                claim = observation["claim"]
+                adverse[(claim["requirement"], claim["evidence"], claim["polarity"], bool(refs))] = observation["id"]
+        counted = {(support["requirement"], support["evidence"]) for other in data["handoffs"]
+                   if other["candidate"] == handoff["candidate"] and other.get("claims", {}).get("status") == "present"
+                   for support in other["claims"]["supports"]}
+        # Supports already counted on evicted handoffs of this candidate (dedupe keys in the index).
+        evicted_keys = _archive_totals(state).support_keys.get(str(handoff["candidate"]), set()) if _eviction_entries(state) else set()
+        declared = {str(check["id"]) for check in state.get("checks", [])}
+        supports: list[dict[str, object]] = []
+        pending: list[dict[str, object]] = []
+        duplicates = 0
+        for claim in parsed["claims"]:
+            assigned = claim["requirement"] in handoff["requirement_refs"]
+            if assigned and claim["polarity"] == "supports":
+                key = (claim["requirement"], claim["evidence"])
+                if key in counted or (evicted_keys and _support_key(handoff["candidate"], claim["requirement"], claim["evidence"]) in evicted_keys):
                     duplicates += 1
-                    continue
-                adverse[key] = None
-                pending.append({**claim, "assigned": assigned})
-            ids = _claim_observation_ids(str(handoff["id"]), _task_object_ids(state), len(pending))
-            for identifier, claim in zip(ids, pending):
-                record = {key: claim[key] for key in ("requirement", "polarity", "basis", "evidence", "text_truncated", "normalized") if key in claim}
-                additions.append(("observations", str(handoff["producer"]), {
-                    **({"provenance": provenance} if provenance else {}),
-                    "id": identifier, "candidate": handoff["candidate"], "handoff_id": handoff["id"],
-                    "requirement_refs": [claim["requirement"]] if claim["assigned"] else [],
-                    "source_refs": [identifier + ".s"], "text": claim["text"], "claim": record,
-                    "sources": [{"id": identifier + ".s", "kind": "check" if claim["evidence"] in declared else "claim-evidence",
-                                 "locator": claim["evidence"], "summary": f"{claim['basis']} evidence cited by a typed {claim['polarity']} claim"}],
-                }))
-                if not claim["assigned"]:
-                    response["unassigned"].append(identifier)
-            marker = {"status": "present", "total": parsed["total"], "truncated": parsed["truncated"], "invalid": parsed["invalid"],
-                      "duplicates": duplicates, "supports": supports, "observations": ids}
-            response.update(observations=ids, supports=_support_counts(supports), duplicates=duplicates)
-        handoff["claims"] = marker
-        state["schema_version"] = max(state["schema_version"], _VERIFICATION_SCHEMA_VERSION, _feature_schema(state))
-        if additions:
-            _append_continuity_items(state, additions, bump=False, trusted=True)
-        else:
-            _validate_continuity(state)
-        state["revision"] += 1
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
+                else:
+                    counted.add(key)
+                    supports.append({"requirement": claim["requirement"], "evidence": claim["evidence"], "basis": claim["basis"]})
+                continue
+            key = (claim["requirement"], claim["evidence"], claim["polarity"], assigned)
+            if key in adverse:
+                duplicates += 1
+                continue
+            adverse[key] = None
+            pending.append({**claim, "assigned": assigned})
+        ids = _claim_observation_ids(str(handoff["id"]), _task_object_ids(state), len(pending))
+        for identifier, claim in zip(ids, pending):
+            record = {key: claim[key] for key in ("requirement", "polarity", "basis", "evidence", "text_truncated", "normalized") if key in claim}
+            additions.append(("observations", str(handoff["producer"]), {
+                **({"provenance": provenance} if provenance else {}),
+                "id": identifier, "candidate": handoff["candidate"], "handoff_id": handoff["id"],
+                "requirement_refs": [claim["requirement"]] if claim["assigned"] else [],
+                "source_refs": [identifier + ".s"], "text": claim["text"], "claim": record,
+                "sources": [{"id": identifier + ".s", "kind": "check" if claim["evidence"] in declared else "claim-evidence",
+                             "locator": claim["evidence"], "summary": f"{claim['basis']} evidence cited by a typed {claim['polarity']} claim"}],
+            }))
+            if not claim["assigned"]:
+                response["unassigned"].append(identifier)
+        marker = {"status": "present", "total": parsed["total"], "truncated": parsed["truncated"], "invalid": parsed["invalid"],
+                  "duplicates": duplicates, "supports": supports, "observations": ids}
+        response.update(observations=list(ids), supports=_support_counts(supports), duplicates=duplicates)
+    handoff["claims"] = marker
+    state["schema_version"] = max(state["schema_version"], _VERIFICATION_SCHEMA_VERSION, _feature_schema(state))
+    if additions:
+        _append_continuity_items(state, additions, bump=False, trusted=True)
+    else:
+        _validate_continuity(state)
+    state["revision"] += 1
     return response
 
 
@@ -5555,13 +5497,8 @@ def task_ingest_claims(root: Path, handoff_id: str, text: str | None = None, *, 
     if (text is None) == (input_file is None):
         raise ValueError("task-ingest-claims takes exactly one of the message text or a message file")
     message = text if text is not None else _read_input_text(input_file)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        if base_revision is not None:
-            check_revision(state, base_revision)
+    with _edit_task(root, base_revision, optional_revision=True) as state:
         claims = ingest_claims(state, handoff_id, message)
-        if claims["changed"]:
-            _write_state(root, state)
     changed = ["evidence_continuity"] if claims["changed"] else []
     response = task_write_response(state, changed, appended=list(claims["observations"])) if compact_evidence else _task_ack(state, changed)
     response["claims"] = {key: value for key, value in claims.items() if key != "changed"}
@@ -5585,7 +5522,7 @@ def set_handoff_usage(state: dict[str, object], handoff_id: str, usage: object) 
         return dict(handoff["usage"]) if isinstance(handoff.get("usage"), dict) else {field: None for field in USAGE_FIELDS}
     merged = _merged_usage(handoff, usage)
     handoff = _handoff(state, handoff_id)
-    handoff["usage"] = merged
+    handoff["usage"] = dict(merged)
     state["schema_version"] = max(state["schema_version"], _VERIFICATION_SCHEMA_VERSION, _feature_schema(state))
     state["revision"] += 1
     return merged
@@ -5618,15 +5555,10 @@ def task_handoff_usage(root: Path, handoff_id: str, input_file: str | dict[str, 
     """Adapter-called: record dispatch usage on a handoff (see ``set_handoff_usage``)."""
     root = _repo_root(root)
     usage = dict(input_file) if isinstance(input_file, dict) else _read_input(input_file)
-    with _lock(root):
-        state = _load_state(root, active=True)
-        if base_revision is not None:
-            check_revision(state, base_revision)
-        foreign = "executor_host" in _handoff(state, handoff_id, rehydrate=False)
+    with _edit_task(root, base_revision, optional_revision=True) as state:
+        revision = state["revision"]
         stored = set_handoff_usage(state, handoff_id, usage)
-        if not foreign:
-            _write_state(root, state)
-    if foreign:
+    if state["revision"] == revision:
         return {**_task_ack(state, []), "handoff_id": handoff_id, "usage": stored,
                 "ignored": "foreign-runner usage is recorded with the foreign result"}
     return {**_task_ack(state, ["evidence_continuity"]), "handoff_id": handoff_id, "usage": stored}
@@ -5812,10 +5744,9 @@ def reserve_foreign_handoff(state: dict[str, object], record: object, *, executo
     if transport_agent_id_hash is not None:
         item["transport_agent_id_hash"] = _hash_argument(transport_agent_id_hash, "transport_agent_id_hash")
     root = _state_root(state, root)
-    candidate = copy.deepcopy(state)
-    _append_continuity_items(candidate, [("handoffs", None, item)], trusted=True)
-    _write_body(root, str(state["task_id"]), sha, raw)
-    state.update(candidate)
+    with _stage_ledger(state) as draft:
+        _append_continuity_items(draft, [("handoffs", None, item)], trusted=True)
+        _write_body(root, str(state["task_id"]), sha, raw)
     return {"handoff_id": item["id"], "executor_host": executor_host, "prompt_sha256": sha, "run_state": "reserved"}
 
 
@@ -5836,15 +5767,11 @@ def register_foreign_launch(state: dict[str, object], handoff_id: str, foreign_s
         raise ThalirisError(_errors.FOREIGN_RUN_INVALID, "relay identity does not match the reservation",
                             recovery="launch the run from the relay the handoff was reserved for; nothing was recorded",
                             details={"handoff_id": handoff["id"], "field": "transport_agent_id_hash"})
-    snapshot = copy.deepcopy(state)
-    try:
+    with _stage_ledger(state) as draft:
+        handoff = _handoff(draft, handoff_id)
         handoff.update(foreign_session_hash=session, transport_agent_id_hash=transport, run_state="launched")
-        _validate_continuity(state)
-        state["revision"] += 1
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
+        _validate_continuity(draft)
+        draft["revision"] += 1
     return {"handoff_id": handoff["id"], "run_state": "launched", "executor_host": handoff["executor_host"]}
 
 
@@ -5903,8 +5830,8 @@ def record_foreign_result(state: dict[str, object], handoff_id: str, result_text
         if parse_claim_block(claims_block) != parsed:
             raise ThalirisError(_errors.FOREIGN_RUN_INVALID, "foreign claims block differs from the result body",
                                 details={"field": "claims_block", "expected": "the final fenced claims block from result_text or null"})
-    snapshot = copy.deepcopy(state)
-    try:
+    with _stage_ledger(state) as draft:
+        handoff = _handoff(draft, handoff_id)
         merged = None
         if usage is not None:
             report = dict(usage) if isinstance(usage, dict) else usage
@@ -5914,14 +5841,10 @@ def record_foreign_result(state: dict[str, object], handoff_id: str, result_text
         sha = hashlib.sha256(raw).hexdigest()
         handoff.update(run_state=outcome, result_sha256=sha, result_source=FOREIGN_RESULT_SOURCE)
         if merged is not None:
-            handoff["usage"] = merged
-        claims = _ingest_claims(state, handoff, parsed, provenance=FOREIGN_RUNNER_PROVENANCE)
-        state["schema_version"] = max(state["schema_version"], _CROSS_HOST_SCHEMA_VERSION)
-        _write_body(root, str(state["task_id"]), sha, raw)
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
+            handoff["usage"] = dict(merged)
+        claims = _ingest_claims(draft, handoff, parsed, provenance=FOREIGN_RUNNER_PROVENANCE)
+        draft["schema_version"] = max(draft["schema_version"], _CROSS_HOST_SCHEMA_VERSION)
+        _write_body(root, str(draft["task_id"]), sha, raw)
     return {"handoff_id": handoff["id"], "run_state": outcome, "result_sha256": sha, "result_source": FOREIGN_RESULT_SOURCE,
             "usage": merged, "claims": {key: value for key, value in claims.items() if key != "changed"}}
 
@@ -5942,15 +5865,11 @@ def cancel_foreign_run(state: dict[str, object], handoff_id: str, reason: str) -
                 "cancel_reason": handoff["cancel_reason"]}, False
     if handoff["run_state"] not in FOREIGN_LIVE_RUN_STATES:
         raise _run_conflict(handoff, "be cancelled", FOREIGN_LIVE_RUN_STATES)
-    snapshot = copy.deepcopy(state)
-    try:
+    with _stage_ledger(state) as draft:
+        handoff = _handoff(draft, handoff_id)
         handoff.update(run_state="cancelled", cancel_reason=reason)
-        _validate_continuity(state)
-        state["revision"] += 1
-    except BaseException:
-        state.clear()
-        state.update(snapshot)
-        raise
+        _validate_continuity(draft)
+        draft["revision"] += 1
     return {"handoff_id": handoff["id"], "run_state": "cancelled", "already_cancelled": False, "cancel_reason": reason}, True
 
 
@@ -5991,41 +5910,32 @@ def foreign_body(root: Path, state: dict[str, object], handoff_id: str, kind: st
 # Root-level, locked forms of the foreign-run functions. A supplied ``base_revision`` is enforced
 # strictly; without one the write is serialized by the task lock like ``task-observe``.
 
-def _foreign_transaction(root: Path, base_revision: int | None, body, *, active: bool = True, require_revision: bool = False):
-    root = _repo_root(root)
-    with _lock(root):
-        state = _load_state(root, active=active)
-        if base_revision is not None or require_revision:
-            check_revision(state, base_revision)
-        result, changed = body(root, state)
-        if changed:
-            _write_state(root, state)
-    return state, result, changed
-
-
 def task_foreign_reserve(root: Path, actor: str, base_revision: int, handoff: dict[str, object], *, executor_host: str,
                          prompt: str, transport_agent_id_hash: str | None = None) -> dict[str, object]:
     """Adapter-called: reserve a foreign-runner handoff (see ``reserve_foreign_handoff``); strict CAS."""
     _bounded_label(actor, "continuity actor")
     _refuse_reserved_actor(actor)
-    state, result, _ = _foreign_transaction(root, base_revision, lambda root, state: (reserve_foreign_handoff(
-        state, handoff, executor_host=executor_host, prompt=prompt, transport_agent_id_hash=transport_agent_id_hash, root=root), True),
-        require_revision=True)
+    root = _repo_root(root)
+    with _edit_task(root, base_revision) as state:
+        result = reserve_foreign_handoff(state, handoff, executor_host=executor_host, prompt=prompt,
+                                         transport_agent_id_hash=transport_agent_id_hash, root=root)
     return {**_task_ack(state, ["evidence_continuity"]), "foreign": result}
 
 
 def task_foreign_launch(root: Path, handoff_id: str, foreign_session_hash: str, transport_agent_id_hash: str,
                         *, base_revision: int | None = None) -> dict[str, object]:
     """Launcher-called: ``register_foreign_launch`` under the task lock."""
-    state, result, _ = _foreign_transaction(root, base_revision, lambda root, state: (register_foreign_launch(
-        state, handoff_id, foreign_session_hash, transport_agent_id_hash), True))
+    root = _repo_root(root)
+    with _edit_task(root, base_revision, optional_revision=True) as state:
+        result = register_foreign_launch(state, handoff_id, foreign_session_hash, transport_agent_id_hash)
     return {**_task_ack(state, ["evidence_continuity"]), "foreign": result}
 
 
 def task_foreign_bind(root: Path, foreign_session_hash: str, *, base_revision: int | None = None) -> dict[str, object]:
     """Foreign-adapter-called: ``bind_foreign_session`` for the selected task (``binding`` null when none matches)."""
-    state, binding, changed = _foreign_transaction(root, base_revision, lambda root, state: bind_foreign_session(
-        state, foreign_session_hash), active=False)
+    root = _repo_root(root)
+    with _edit_task(root, base_revision, optional_revision=True, allow_done=True) as state:
+        binding, changed = bind_foreign_session(state, foreign_session_hash)
     return {**_task_ack(state, ["evidence_continuity"] if changed else []), "binding": binding}
 
 
@@ -6033,14 +5943,17 @@ def task_foreign_result(root: Path, handoff_id: str, result_text: str, claims_bl
                         usage: dict[str, object] | None = None, *, outcome: str = "completed",
                         base_revision: int | None = None) -> dict[str, object]:
     """Launcher-called: ``record_foreign_result`` under the task lock."""
-    state, result, _ = _foreign_transaction(root, base_revision, lambda root, state: (record_foreign_result(
-        state, handoff_id, result_text, claims_block, usage, outcome=outcome, root=root), True))
+    root = _repo_root(root)
+    with _edit_task(root, base_revision, optional_revision=True) as state:
+        result = record_foreign_result(state, handoff_id, result_text, claims_block, usage, outcome=outcome, root=root)
     return {**_task_ack(state, ["evidence_continuity"]), "foreign": result}
 
 
 def task_foreign_cancel(root: Path, handoff_id: str, reason: str, *, base_revision: int | None = None) -> dict[str, object]:
     """Adapter- or launcher-called: ``cancel_foreign_run`` under the task lock."""
-    state, result, changed = _foreign_transaction(root, base_revision, lambda root, state: cancel_foreign_run(state, handoff_id, reason))
+    root = _repo_root(root)
+    with _edit_task(root, base_revision, optional_revision=True) as state:
+        result, changed = cancel_foreign_run(state, handoff_id, reason)
     return {**_task_ack(state, ["evidence_continuity"] if changed else []), "foreign": result}
 
 

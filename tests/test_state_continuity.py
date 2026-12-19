@@ -115,7 +115,7 @@ def test_malformed_v6_state_is_refused_not_promoted(tmp_path, damage):
 def test_bool_and_string_versions_are_not_promoted(tmp_path):
     root = repo(tmp_path)
     core.task_start(root, "types", None, None)
-    for version in (True, "6", 6.0):
+    for version in (True, "6", 6.0, 7.0, float(core._STATE_SCHEMA_VERSION)):
         rewrite_version(root, version)
         with pytest.raises(ValueError):
             core.task_show(root)

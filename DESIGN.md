@@ -235,10 +235,24 @@ promotion quotas, or milestone fields.
 
 ### Verification-first ledger
 
-Core 0.6.0. A task that uses none of these keeps its exact behaviour. Schema
-promotion is a forward chain (7, 8, 9, 10): an older ledger is read as the current
-schema in memory and written as the current schema on its next write; only a newer
-schema than the running Core is refused, with a recovery that names the upgrade.
+Core validates a ledger under its stored schema (7–12). Schema 6 first
+converts to the base shape, 7. All supported shapes are additive, so a single
+in-memory version change suffices after validation. The next successful edit
+writes the current schema. Reads and no-ops preserve the original bytes.
+
+For ordinary edits of an existing task, `_edit_task` owns the lock, load,
+identity and revision checks, and publication. Mutations advance the revision
+once. A no-op leaves it unchanged. Checks run outside the lock and re-enter
+with a fresh snapshot before appending. Task creation and authority mode
+selection keep their distinct publication rules.
+
+Adapters can also apply these mutations to an already locked state. Compound
+changes use `_stage_ledger` to prepare a draft before replacing the caller's
+state. Only the evidence lists and mutable handoff rows need copies. Existing
+evidence bodies are read-only and nested handoff values are replaced whole.
+Archive index updates replace entries and may remove the final index. A failed
+validation or sidecar write leaves the caller's original references intact.
+The adapter still owns authorization and the authority checkpoint.
 
 **Hot/cold ledger archive (schema 11; segment collection in 12).** The hot ledger stays within 512 KiB
 (`core.task_state_capacity()`). It is written as compact JSON, and a write whose hot

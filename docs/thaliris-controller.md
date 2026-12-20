@@ -1,6 +1,7 @@
 # Thaliris Controller instructions
 
-Canonical package resource: `src/thaliris_codex/controller_instructions.md`.
+This Core reference describes Controller responsibilities. The Codex adapter
+renders its own Controller reference from `src/thaliris_codex/controller_instructions.md`.
 The installed pinned runner returns a procedure index with `controller-instructions`
 and one selected procedure with `controller-instructions --section <name>`.
 Normal Controller guidance is resident in the normal bootstrap response/context:
@@ -22,7 +23,7 @@ and reports the current digest and byte count. This is not proof inferred from s
 persisted session state, transcript state, or authority. Never pass it to a new session
 or fresh child. Omit it when the END marker is missing or guidance changed; bootstrap
 returns the full current copy. Missing context can also retrieve an exact section.
-Repository docs are rendered from this resource. Assigned children follow their selected handoff and role; they
+Assigned children follow their selected handoff and role. They
 may retrieve other rules on demand within their authority. Retrieval grants no authority.
 
 ## Startup and admission
@@ -172,17 +173,23 @@ single-agent permits ordinary execution without children. Isolation and readonly
 boundaries hold in every mode. Damaged management does not transfer child duties
 to Controller; diagnose the management failure and keep assurance UNKNOWN.
 
-Choose the minimum necessary fresh role for the Workstream's work shape:
+Choose the minimum necessary fresh role for the Workstream's work shape.
 
-| Role | Responsibility | Default native model/effort |
-| --- | --- | --- |
-| Investigator | Selected factual discovery, including nested Scanner work | gpt-6-luna/max |
-| Curator | Selected durable knowledge and INDEX reconciliation | gpt-6-luna/max |
-| Reasoning Specialist | Independent challenge to the decision basis | gpt-6.3-astra/high |
-| Implementer | Stable direction and deterministic convergence | gpt-6-luna/max |
-| Focused Implementer | Coupled invariants and sustained reasoning/implementation | gpt-6.3-astra/high |
-| Verifier | Optional read-only compatibility and readiness checks | gpt-6-luna/max |
-| Reviewer | Optional independent read-only candidate challenge | gpt-6.3-astra/high |
+| Role | Responsibility |
+| --- | --- |
+| Investigator | Selected factual discovery, including nested Scanner work |
+| Curator | Selected durable knowledge and INDEX reconciliation |
+| Reasoning Specialist | Independent challenge to the decision basis |
+| Implementer | Stable direction and deterministic convergence |
+| Focused Implementer | Coupled invariants and sustained reasoning/implementation |
+| Verifier | Optional read-only compatibility and readiness checks |
+| Reviewer | Optional independent read-only candidate challenge |
+
+Adapters own native model and reasoning-effort routes. For Codex, use
+`controller-instructions --section routing` for the current routing policy and
+the `dispatch_hint` returned alongside `next_dispatch` for the selected route
+before native overrides. The source tables are `dispatch._WORK_DEFAULTS` and
+`roles.ROLE_MODEL_ROUTING_DEFAULTS`.
 
 Controller has no fixed model, effort or native profile; Host/user selection applies.
 Investigator gathers broad facts, not architecture decisions. Reasoning Specialist
@@ -192,18 +199,13 @@ covering Implementer and Focused Implementer; profiles select execution facts fo
 those same semantic roles. Stable direction and deterministic convergence use
 ordinary Implementer; coupled invariants requiring sustained reasoning use Focused
 Implementer. Choose one profile per Workstream, not a ladder or size threshold.
-Any Astra selection requires current-task user authorization before spawn, including
-when the Hook would supply Astra for an omitted model. Without authorization,
-explicitly select a permitted model that meets the task minimum or report the conflict. Static
-Astra medium/xhigh compatibility profiles retain their fixed bindings (`gpt-6.3-astra`);
-do not use them to bypass that authorization. Ordinary profiles allow native model/effort
-selection within the selected task constraints. Known children cannot choose any
-Astra-family model (`gpt-6-astra`, `gpt-6.2-astra` or a later release)
-for their own delegation. This restriction does not mechanically prove current-task
-human opt-in; preserve that decision in the selected handoff.
-The dedicated luna-only installation requires `execution_constraint: luna-only`
-in the authority contract; it retains semantic roles, restricts ordinary profiles
-to the Luna family, and forbids Astra. Children cannot alter the frozen constraint.
+Codex Astra selection requires an applicable user-set standing preference or
+explicit task approval before spawn, including when an adapter default or fixed
+compatibility profile supplies the model. Keep the authorization basis and frozen
+route restrictions in the selected handoff. Known children cannot select Astra for
+their own delegation. The dedicated `luna-only` installation also requires
+`execution_constraint: luna-only` in the authority contract. Follow the adapter's
+routing procedure for profile bindings and execution constraints.
 
 ## Handoff and operational acceptance
 

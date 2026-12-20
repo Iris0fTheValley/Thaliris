@@ -10,6 +10,7 @@ and a meaningful boundary, rather than an old rule followed by overrides/excepti
 | Codex global/project | Cross-role authority/isolation boundaries, one-shot startup entry and canonical procedure pointers | `_global_agents_block()` and `render_managed()` in the Codex adapter |
 | Codex Controller bootstrap response | Resident normal orchestration delivered through already-required startup; exceptional recovery/maintenance retrieved only when needed | `controller_instructions.md` rendered by `codex_bootstrap.controller_guidance()` |
 | Codex native role | Own responsibility/style/delegation/endpoint/output | `thaliris_codex.roles`; native TOMLs are generated |
+| Codex native routing | Resolve current routes for the selected work and role | `thaliris_codex.dispatch` and `thaliris_codex.roles`; see `controller-instructions --section routing` |
 | Core documents | Shared semantic explanation, rationale and protocol | Shared routing/role/task-authority documents |
 | DSH native policy | User-editable Controller/role records, model/tool/context grants | `policy.mjs`, `role-templates.mjs`; bundle patch is generated |
 
@@ -31,6 +32,22 @@ against accepted criteria; lack of blockers alone is insufficient evidence.
 Use a stable language per matrix/narrative and preserve established semantic islands where
 translation loses meaning. Selective multilingual treatment optimizes representation; it is
 not random switching or a claim that more languages improve every task.
+
+## Discover knowledge when it can change a decision
+
+When direction, architecture or replanning depends on the project's long-term
+purpose or invariants, start with the Project Identity summary and retrieve the
+relevant items with `identity-get --item <id>`. See [Project Identity](thaliris-project-identity.md).
+
+For prior decisions, reusable findings or milestone commitments, start with
+`.agent-memory/INDEX.md` and `.milestones/INDEX.md`. Use `catalog` for bounded
+discovery and `document-get` for selected pages. Recheck a source when a material
+change or freshness observation can affect the decision. See
+[durable retrieval](thaliris-controller.md#durable-retrieval-and-knowledge-admission).
+
+In delegated work, route open discovery to an Investigator with the specific gap.
+Carry forward only the decision basis the recipient needs, including relevant
+constraints, evidence against the decision and unresolved questions.
 
 ## Research motivation and limits
 
